@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use waypoint_core::limits::BLOCK_SIZE;
 use waypoint_core::peer::BlockRef;
-use waypoint_core::pieces::{Bitfield, PeerKey, Picker, RANDOM_FIRST, piece_count, piece_size};
+use waypoint_core::pieces::{
+    Bitfield, PeerKey, Picker, PiecePriority, RANDOM_FIRST, piece_count, piece_size,
+};
 use waypoint_core::testkit::Rng;
 
 const B: u32 = BLOCK_SIZE;
@@ -331,12 +333,14 @@ fn randomised_swarm_simulation() {
         totals.duplicates += s.duplicates;
         totals.timeouts += s.timeouts;
         totals.failures += s.failures;
+        totals.skip_cancels += s.skip_cancels;
     }
     // the simulation really exercised the interesting paths
     assert!(totals.cancels > 0, "{totals:?}");
     assert!(totals.duplicates > 0, "{totals:?}");
     assert!(totals.timeouts > 0, "{totals:?}");
     assert!(totals.failures > 0, "{totals:?}");
+    assert!(totals.skip_cancels > 0, "{totals:?}");
 }
 
 #[derive(Debug, Default)]
@@ -345,6 +349,7 @@ struct Stats {
     duplicates: u32,
     timeouts: u32,
     failures: u32,
+    skip_cancels: u32,
 }
 
 fn simulate(seed: u64) -> Stats {
@@ -360,6 +365,13 @@ fn simulate(seed: u64) -> Stats {
         }
     }
     let mut p = Picker::new(n, piece_length, total, &have);
+    let random_priority = |rng: &mut Rng| match rng.below(4) {
+        0 => PiecePriority::Skip,
+        1 => PiecePriority::High,
+        _ => PiecePriority::Normal,
+    };
+    let mut prios: Vec<PiecePriority> = (0..n).map(|_| random_priority(&mut rng)).collect();
+    assert!(p.set_priorities(&prios).is_empty());
 
     // peers: key -> bitfield; one seed so the torrent can always finish
     let mut peers: BTreeMap<PeerKey, Bitfield> = BTreeMap::new();
@@ -405,6 +417,10 @@ fn simulate(seed: u64) -> Stats {
                         "seed {seed}: picked a piece the peer lacks"
                     );
                     assert!(!p.have().has(blk.index));
+                    assert!(
+                        prios[blk.index as usize].is_wanted(),
+                        "seed {seed}: picked a skipped piece"
+                    );
                     if p.in_endgame() || endgame_before {
                         endgame_blocks.insert(blk);
                     }
@@ -448,6 +464,33 @@ fn simulate(seed: u64) -> Stats {
                     );
                     pending.swap_remove(pos.unwrap());
                     stats.timeouts += 1;
+                }
+            }
+            2 => {
+                // the user changes a few file priorities
+                let before = prios.clone();
+                for _ in 0..3 {
+                    let i = rng.below(u64::from(n)) as usize;
+                    prios[i] = random_priority(&mut rng);
+                }
+                let mut cancels = p.set_priorities(&prios);
+                cancels.sort();
+                let newly_skipped: BTreeSet<u32> = (0..n)
+                    .filter(|&i| before[i as usize].is_wanted() && !prios[i as usize].is_wanted())
+                    .collect();
+                let mut live: Vec<(PeerKey, BlockRef)> = pending
+                    .iter()
+                    .filter(|(_, b, l)| *l && newly_skipped.contains(&b.index))
+                    .map(|(k, b, _)| (*k, *b))
+                    .collect();
+                live.sort();
+                assert_eq!(cancels, live, "seed {seed}: skip released");
+                stats.skip_cancels += cancels.len() as u32;
+                // the engine cancels them and drops the partial piece buffers
+                pending.retain(|(_, b, _)| !newly_skipped.contains(&b.index));
+                for i in newly_skipped.iter().filter(|&&i| !p.have().has(i)) {
+                    received.retain(|b, _| b.index != *i);
+                    endgame_blocks.retain(|b| b.index != *i);
                 }
             }
             _ => {}
@@ -499,8 +542,9 @@ fn simulate(seed: u64) -> Stats {
         }
     }
 
-    // every block of every missing piece was accepted exactly once
-    for i in (0..n).filter(|&i| !have.has(i)) {
+    // every block of every missing wanted piece was accepted exactly once
+    assert_eq!(p.wanted_remaining_bytes(), 0);
+    for i in (0..n).filter(|&i| !have.has(i) && prios[i as usize].is_wanted()) {
         let size = piece_size(total, piece_length, i).unwrap();
         let mut begin = 0;
         while begin < size {
@@ -516,4 +560,162 @@ fn simulate(seed: u64) -> Stats {
     }
     assert!(!p.in_endgame());
     stats
+}
+
+fn picker_10x2() -> (Picker, Bitfield) {
+    // 10 pieces of 2 blocks, the last piece 100 bytes short of full
+    let total = 20 * u64::from(B) - 100;
+    let p = Picker::new(10, 2 * B, total, &Bitfield::new(10));
+    (p, Bitfield::full(10))
+}
+
+fn prios(spec: &str) -> Vec<PiecePriority> {
+    spec.chars()
+        .map(|c| match c {
+            's' => PiecePriority::Skip,
+            'h' => PiecePriority::High,
+            _ => PiecePriority::Normal,
+        })
+        .collect()
+}
+
+#[test]
+fn skipped_pieces_never_requested_and_complete() {
+    let (mut p, full) = picker_10x2();
+    p.peer_bitfield(1, &full);
+    assert_eq!(p.wanted_count(), 10);
+    assert_eq!(p.wanted_remaining_bytes(), 20 * u64::from(B) - 100);
+    assert!(p.set_priorities(&prios("snsnsnsnsn")).is_empty());
+    assert_eq!(p.wanted_count(), 5);
+    assert_eq!(p.wanted_remaining_bytes(), 10 * u64::from(B) - 100);
+    assert!(p.interesting(&full));
+    assert!(!p.interesting(&bf(10, [0, 2, 4])));
+    let got = p.pick(1, &full, 100, 0, 7);
+    assert_eq!(got.len(), 10);
+    assert!(got.iter().all(|b| b.index % 2 == 1), "{got:?}");
+    assert!(p.pick(1, &full, 100, 0, 7).is_empty());
+    for blk in &got {
+        if let Some(i) = p.block_received(1, *blk).piece_complete {
+            p.piece_verified(i);
+        }
+    }
+    assert!(p.is_complete());
+    assert!(!p.have().is_complete());
+    assert_eq!(p.wanted_have_count(), 5);
+    assert_eq!(p.wanted_remaining_bytes(), 0);
+    assert!(!p.in_endgame());
+    assert!(!p.interesting(&full));
+    // a verified piece set to Skip and back keeps counting as had
+    p.set_priorities(&prios("ssssssssss"));
+    assert_eq!((p.wanted_count(), p.wanted_remaining_bytes()), (0, 0));
+    assert!(p.is_complete());
+    p.set_priorities(&prios("snsnsnsnsn"));
+    assert_eq!(p.wanted_have_count(), 5);
+    assert!(p.is_complete());
+}
+
+#[test]
+fn high_before_normal() {
+    let have = bf(10, 0..RANDOM_FIRST);
+    let mut p = Picker::new(10, 2 * B, 20 * u64::from(B), &have);
+    let full = Bitfield::full(10);
+    p.peer_bitfield(1, &full);
+    p.peer_bitfield(2, &full);
+    p.peer_bitfield(3, &bf(10, (0..10).filter(|&i| i != 9)));
+    // 9 is rarest, but 5 and 6 are High; rarest first among High: 6 is rarer than 5
+    p.peer_gone(3);
+    p.peer_bitfield(3, &bf(10, (0..10).filter(|&i| i != 9 && i != 6)));
+    p.set_priorities(&prios("nnnnnhhnnn"));
+    let got = p.pick(1, &full, 2, 0, 0);
+    assert_eq!(pieces_of(&got), BTreeSet::from([6]));
+    let got = p.pick(1, &full, 1, 0, 0);
+    assert_eq!(pieces_of(&got), BTreeSet::from([5]));
+    // then the rarest Normal piece; piece 5 is still partial and comes first
+    let got = p.pick(2, &full, 3, 0, 0);
+    assert_eq!(got[0].index, 5);
+    assert_eq!(got[1].index, 9);
+    // partial High pieces come before partial Normal ones
+    p.peer_gone(1);
+    p.peer_gone(2);
+    let got = p.pick(3, &full, 10, 0, 0);
+    let order: Vec<u32> = got.iter().map(|b| b.index).collect();
+    assert_eq!(order[..6], [5, 5, 6, 6, 9, 9]);
+    // the random first phase also prefers High
+    let mut q = Picker::new(1000, B, 1000 * u64::from(B), &Bitfield::new(1000));
+    let mut pr = vec![PiecePriority::Normal; 1000];
+    pr[123] = PiecePriority::High;
+    q.set_priorities(&pr);
+    for r in [0, 500, 999] {
+        let mut q = q.clone();
+        assert_eq!(q.pick(1, &Bitfield::full(1000), 1, 0, r)[0].index, 123);
+    }
+}
+
+#[test]
+fn priority_changes_mid_download() {
+    let (mut p, full) = picker_10x2();
+    p.peer_bitfield(1, &full);
+    p.peer_bitfield(2, &full);
+    p.set_priorities(&prios("nsssssssss"));
+    let a = p.pick(1, &full, 1, 0, 0);
+    assert_eq!(
+        a,
+        vec![BlockRef {
+            index: 0,
+            begin: 0,
+            length: B
+        }]
+    );
+    let b = p.pick(2, &full, 4, 0, 0);
+    // only one block of piece 0 is left; endgame then duplicates peer 1's block
+    assert_eq!(
+        b[0],
+        BlockRef {
+            index: 0,
+            begin: B,
+            length: B
+        }
+    );
+    assert!(p.in_endgame());
+    // Skip to Normal makes pieces pickable again and ends endgame
+    p.set_priorities(&prios("nnssssssss"));
+    assert!(!p.in_endgame());
+    let c = p.pick(1, &full, 2, 0, 0);
+    assert_eq!(pieces_of(&c), BTreeSet::from([1]));
+    // receive one block of piece 1, then skip it: outstanding requests come back to cancel
+    assert!(!p.block_received(1, c[0]).duplicate);
+    let mut cancels = p.set_priorities(&prios("nsssssssss"));
+    cancels.sort();
+    assert_eq!(cancels, vec![(1, c[1])]);
+    assert!(p.block_received(1, c[1]).duplicate);
+    // Normal to Skip on piece 0 releases every request on it, endgame copies too
+    let mut cancels = p.set_priorities(&prios("ssssssssss"));
+    cancels.sort();
+    let mut want: Vec<(PeerKey, BlockRef)> = a.iter().map(|&x| (1, x)).collect();
+    want.extend(b.iter().map(|&x| (2, x)));
+    want.sort();
+    assert_eq!(cancels, want);
+    assert!(p.is_complete());
+    assert!(p.pick(1, &full, 10, 0, 0).is_empty());
+    // back to Normal: piece 1 starts over, its earlier block is wanted again
+    p.set_priorities(&prios("snssssssss"));
+    let d = p.pick(2, &full, 10, 0, 0);
+    assert_eq!(d.len(), 2);
+    assert!(d.contains(&c[0]));
+}
+
+#[test]
+fn endgame_ignores_skipped_pieces() {
+    let (mut p, full) = picker_10x2();
+    p.peer_bitfield(1, &full);
+    p.peer_bitfield(2, &full);
+    p.set_priorities(&prios("hnssssssss"));
+    let a = p.pick(1, &full, 4, 0, 0);
+    assert_eq!(pieces_of(&a), BTreeSet::from([0, 1]));
+    assert!(p.in_endgame(), "nothing wanted is left unrequested");
+    let b = p.pick(2, &full, 10, 0, 0);
+    assert_eq!(b.len(), 4);
+    assert!(b.iter().all(|x| x.index < 2));
+    let r = p.block_received(2, b[0]);
+    assert_eq!(r.cancel_at, vec![(1, b[0])]);
 }

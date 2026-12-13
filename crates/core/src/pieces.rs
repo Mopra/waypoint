@@ -231,6 +231,34 @@ pub const RANDOM_FIRST: u32 = 4;
 
 const NOT_FRESH: u32 = u32::MAX;
 
+/// How much a piece is wanted. The engine derives it from file priorities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum PiecePriority {
+    /// Not wanted: never requested, not counted for completion or interest.
+    Skip,
+    /// Wanted, picked after High pieces.
+    #[default]
+    Normal,
+    /// Wanted, picked before Normal pieces.
+    High,
+}
+
+impl PiecePriority {
+    /// Bucket level: 0 for Normal, 1 for High, None for Skip.
+    fn level(self) -> Option<usize> {
+        match self {
+            Self::Skip => None,
+            Self::Normal => Some(0),
+            Self::High => Some(1),
+        }
+    }
+
+    /// True for every priority except Skip.
+    pub fn is_wanted(self) -> bool {
+        self != Self::Skip
+    }
+}
+
 /// Outcome of [`Picker::block_received`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Received {
@@ -238,7 +266,8 @@ pub struct Received {
     pub piece_complete: Option<u32>,
     /// Endgame duplicates of this block still requested from other peers: send them `cancel`.
     pub cancel_at: Vec<(PeerKey, BlockRef)>,
-    /// The block was not wanted: already received, already verified, or not a valid block.
+    /// The block was not wanted: already received, already verified, skipped, or not a
+    /// valid block.
     pub duplicate: bool,
 }
 
@@ -274,11 +303,12 @@ impl Partial {
     }
 }
 
-/// Piece picker: availability, rarest first selection and the block request map.
+/// Piece picker: availability, priorities, rarest first selection and the block request map.
 ///
-/// Pieces nobody has started sit in buckets by availability, so a pick walks from the
-/// rarest bucket and stops at the first pieces the peer has, rather than scanning and
-/// sorting every piece. Started pieces live in a small map and are finished first.
+/// Wanted pieces nobody has started sit in buckets by priority level and availability, so a
+/// pick walks from the rarest bucket of the highest level and stops at the first pieces the
+/// peer has, rather than scanning and sorting every piece. Started pieces live in a small
+/// map and are finished first. Skip pieces are in no bucket and never started.
 #[derive(Debug, Clone)]
 pub struct Picker {
     piece_length: u32,
@@ -286,8 +316,13 @@ pub struct Picker {
     piece_count: u32,
     have: Bitfield,
     availability: Vec<u32>,
-    /// Fresh (not had, not started) pieces by availability.
-    buckets: Vec<Vec<u32>>,
+    priority: Vec<PiecePriority>,
+    /// Pieces whose priority is not Skip.
+    wanted: Bitfield,
+    wanted_have: u32,
+    wanted_left_bytes: u64,
+    /// Fresh (wanted, not had, not started) pieces: [level][availability] -> pieces.
+    buckets: [Vec<Vec<u32>>; 2],
     /// Position of each fresh piece in its bucket, or NOT_FRESH.
     pos: Vec<u32>,
     fresh: u32,
@@ -300,6 +335,7 @@ pub struct Picker {
 
 impl Picker {
     /// A picker for a torrent, starting from the verified pieces in `have`.
+    /// Every piece starts at [`PiecePriority::Normal`].
     pub fn new(piece_count: u32, piece_length: u32, total_length: u64, have: &Bitfield) -> Self {
         let mut own = Bitfield::new(piece_count);
         for i in have.iter_set() {
@@ -311,7 +347,11 @@ impl Picker {
             piece_count,
             have: own,
             availability: vec![0; piece_count as usize],
-            buckets: vec![Vec::new()],
+            priority: vec![PiecePriority::Normal; piece_count as usize],
+            wanted: Bitfield::new(piece_count),
+            wanted_have: 0,
+            wanted_left_bytes: 0,
+            buckets: [vec![Vec::new()], vec![Vec::new()]],
             pos: vec![NOT_FRESH; piece_count as usize],
             fresh: 0,
             partial: BTreeMap::new(),
@@ -320,7 +360,15 @@ impl Picker {
             peers: HashMap::new(),
         };
         for i in 0..piece_count {
-            if !picker.have.has(i) && picker.size_of(i) > 0 {
+            let size = picker.size_of(i);
+            if size == 0 {
+                continue;
+            }
+            picker.wanted.set(i);
+            if picker.have.has(i) {
+                picker.wanted_have += 1;
+            } else {
+                picker.wanted_left_bytes += u64::from(size);
                 picker.bucket_insert(i);
             }
         }
@@ -335,13 +383,26 @@ impl Picker {
         self.availability.get(index as usize).copied().unwrap_or(0)
     }
 
+    /// The priority of piece `index` (Skip when out of range).
+    pub fn priority(&self, index: u32) -> PiecePriority {
+        self.priority
+            .get(index as usize)
+            .copied()
+            .unwrap_or(PiecePriority::Skip)
+    }
+
     fn bucket_insert(&mut self, index: u32) {
+        let Some(level) = self.priority(index).level() else {
+            return;
+        };
         let a = self.avail(index) as usize;
-        if self.buckets.len() <= a {
-            self.buckets.resize_with(a + 1, Vec::new);
+        let Some(buckets) = self.buckets.get_mut(level) else {
+            return;
+        };
+        if buckets.len() <= a {
+            buckets.resize_with(a + 1, Vec::new);
         }
-        if let (Some(bucket), Some(p)) = (self.buckets.get_mut(a), self.pos.get_mut(index as usize))
-        {
+        if let (Some(bucket), Some(p)) = (buckets.get_mut(a), self.pos.get_mut(index as usize)) {
             *p = bucket.len() as u32;
             bucket.push(index);
             self.fresh += 1;
@@ -355,7 +416,12 @@ impl Picker {
             return false;
         }
         let a = self.avail(index) as usize;
-        let Some(bucket) = self.buckets.get_mut(a) else {
+        let Some(bucket) = self
+            .priority(index)
+            .level()
+            .and_then(|l| self.buckets.get_mut(l))
+            .and_then(|b| b.get_mut(a))
+        else {
             return false;
         };
         if (p as usize) < bucket.len() {
@@ -383,6 +449,69 @@ impl Picker {
             };
         }
         if was_fresh {
+            self.bucket_insert(index);
+        }
+    }
+
+    /// Set every piece's priority; callable at any time. Missing entries count as Normal,
+    /// extra entries are ignored.
+    ///
+    /// A piece that becomes Skip is dropped: its requests are returned so the caller can
+    /// send `cancel`, its received blocks are forgotten (drop the piece buffer), and later
+    /// blocks for it are reported as duplicates. A piece that stops being Skip becomes
+    /// pickable again.
+    pub fn set_priorities(&mut self, priorities: &[PiecePriority]) -> Vec<(PeerKey, BlockRef)> {
+        let mut cancel = Vec::new();
+        for i in 0..self.piece_count {
+            let new = priorities
+                .get(i as usize)
+                .copied()
+                .unwrap_or(PiecePriority::Normal);
+            self.set_one(i, new, &mut cancel);
+        }
+        cancel
+    }
+
+    fn set_one(&mut self, index: u32, new: PiecePriority, cancel: &mut Vec<(PeerKey, BlockRef)>) {
+        let old = self.priority(index);
+        if old == new {
+            return;
+        }
+        let size = self.size_of(index);
+        let had = self.have.has(index);
+        self.bucket_remove(index);
+        if old.is_wanted() && size > 0 {
+            self.wanted.unset(index);
+            if had {
+                self.wanted_have -= 1;
+            } else {
+                self.wanted_left_bytes -= u64::from(size);
+            }
+        }
+        if let Some(p) = self.priority.get_mut(index as usize) {
+            *p = new;
+        }
+        if new.is_wanted() && size > 0 {
+            self.wanted.set(index);
+            if had {
+                self.wanted_have += 1;
+            } else {
+                self.wanted_left_bytes += u64::from(size);
+            }
+        }
+        if !new.is_wanted() {
+            if let Some(part) = self.partial.remove(&index) {
+                self.wanted_blocks -= u64::from(part.wanted);
+                for (b, state) in part.blocks.iter().enumerate() {
+                    if let BlockState::Requested(list) = state
+                        && let Some(block) = block_ref(index, part.size, b as u32)
+                    {
+                        cancel.extend(list.iter().map(|&(k, _)| (k, block)));
+                    }
+                }
+            }
+            self.open.remove(&index);
+        } else if !had && size > 0 && !self.partial.contains_key(&index) {
             self.bucket_insert(index);
         }
     }
@@ -480,9 +609,10 @@ impl Picker {
 
     /// Choose up to `max` blocks to request from `peer`, which has `peer_has`.
     ///
-    /// Order: wanted blocks of partial pieces, then new pieces (random for the first
-    /// [`RANDOM_FIRST`] pieces, rarest first after that), then in endgame blocks already
-    /// requested from other peers, those with the fewest requesters first.
+    /// Order: wanted blocks of partial High pieces, then of partial Normal pieces, then new
+    /// High pieces, then new Normal pieces (random for the first [`RANDOM_FIRST`] pieces,
+    /// rarest first after that), then in endgame blocks already requested from other peers,
+    /// those with the fewest requesters first. Skip pieces are never picked.
     pub fn pick(
         &mut self,
         peer: PeerKey,
@@ -495,12 +625,14 @@ impl Picker {
         if max == 0 {
             return out;
         }
-        let open: Vec<u32> = self
+        let mut open: Vec<u32> = self
             .open
             .iter()
             .copied()
             .filter(|&i| peer_has.has(i))
             .collect();
+        // stable: High first, index order within a level
+        open.sort_by_key(|&i| std::cmp::Reverse(self.priority(i)));
         for index in open {
             if out.len() >= max {
                 break;
@@ -553,29 +685,35 @@ impl Picker {
         out
     }
 
-    /// Fresh pieces the peer has, enough to cover `need` blocks.
+    /// Fresh pieces the peer has, High level first, enough to cover `need` blocks.
     fn choose_fresh(&self, peer_has: &Bitfield, need: usize, random: u64) -> Vec<u32> {
         let mut chosen = Vec::new();
         let mut blocks = 0usize;
-        let mut take = |i: u32, chosen: &mut Vec<u32>| {
-            if self.pos.get(i as usize).is_some_and(|&p| p != NOT_FRESH) && peer_has.has(i) {
+        let mut take = |i: u32, level: usize, chosen: &mut Vec<u32>| {
+            if self.pos.get(i as usize).is_some_and(|&p| p != NOT_FRESH)
+                && self.priority(i).level() == Some(level)
+                && peer_has.has(i)
+            {
                 chosen.push(i);
                 blocks += blocks_in_piece(self.size_of(i)) as usize;
             }
             blocks >= need
         };
-        if self.have.count() < RANDOM_FIRST && self.piece_count > 0 {
-            let start = (random % u64::from(self.piece_count)) as u32;
-            for i in (start..self.piece_count).chain(0..start) {
-                if take(i, &mut chosen) {
-                    break;
-                }
-            }
-        } else {
-            'outer: for bucket in &self.buckets {
-                for &i in bucket {
-                    if take(i, &mut chosen) {
+        let random_phase = self.have.count() < RANDOM_FIRST && self.piece_count > 0;
+        'outer: for level in [1usize, 0] {
+            if random_phase {
+                let start = (random % u64::from(self.piece_count)) as u32;
+                for i in (start..self.piece_count).chain(0..start) {
+                    if take(i, level, &mut chosen) {
                         break 'outer;
+                    }
+                }
+            } else {
+                for bucket in self.buckets.get(level).into_iter().flatten() {
+                    for &i in bucket {
+                        if take(i, level, &mut chosen) {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -634,7 +772,13 @@ impl Picker {
         }
         self.open.remove(&index);
         self.bucket_remove(index);
-        self.have.set(index);
+        if !self.have.has(index) {
+            self.have.set(index);
+            if self.wanted.has(index) {
+                self.wanted_have += 1;
+                self.wanted_left_bytes -= u64::from(self.size_of(index));
+            }
+        }
     }
 
     /// A piece failed its hash check: all of its blocks are wanted again.
@@ -646,8 +790,14 @@ impl Picker {
             self.wanted_blocks -= u64::from(part.wanted);
         }
         self.open.remove(&index);
-        self.have.unset(index);
-        if self.pos.get(index as usize) == Some(&NOT_FRESH) && self.size_of(index) > 0 {
+        if self.have.has(index) {
+            self.have.unset(index);
+            if self.wanted.has(index) {
+                self.wanted_have -= 1;
+                self.wanted_left_bytes += u64::from(self.size_of(index));
+            }
+        }
+        if self.pos.get(index as usize) == Some(&NOT_FRESH) && self.wanted.has(index) {
             self.bucket_insert(index);
         }
     }
@@ -657,12 +807,28 @@ impl Picker {
         &self.have
     }
 
-    /// True when every piece is verified.
+    /// True when every wanted (not Skip) piece is verified.
     pub fn is_complete(&self) -> bool {
-        self.have.is_complete()
+        self.wanted_have == self.wanted.count()
     }
 
-    /// True when every missing block is requested or received, so blocks may be requested twice.
+    /// Number of wanted (not Skip) pieces.
+    pub fn wanted_count(&self) -> u32 {
+        self.wanted.count()
+    }
+
+    /// Number of wanted pieces already verified.
+    pub fn wanted_have_count(&self) -> u32 {
+        self.wanted_have
+    }
+
+    /// Bytes of wanted pieces not yet verified: the tracker `left` value.
+    pub fn wanted_remaining_bytes(&self) -> u64 {
+        self.wanted_left_bytes
+    }
+
+    /// True when every missing wanted block is requested or received, so blocks may be
+    /// requested twice.
     pub fn in_endgame(&self) -> bool {
         !self.is_complete()
             && self.fresh == 0
@@ -675,9 +841,14 @@ impl Picker {
         self.avail(index)
     }
 
-    /// True if the peer has a piece we do not, so we should be interested.
+    /// True if the peer has a wanted piece we do not, so we should be interested.
     pub fn interesting(&self, peer_has: &Bitfield) -> bool {
-        peer_has.has_any_missing_from(&self.have)
+        peer_has
+            .as_bytes()
+            .iter()
+            .zip(self.have.as_bytes())
+            .zip(self.wanted.as_bytes())
+            .any(|((p, h), w)| p & !h & w != 0)
     }
 }
 
