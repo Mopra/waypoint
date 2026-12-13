@@ -1,11 +1,15 @@
-//! Pure: KRPC messages, routing table, tokens, iterative lookup (BEP 5).
+//! Pure: KRPC messages, routing table, tokens, iterative lookup (BEP 5),
+//! with IPv6 support (BEP 32).
 //!
-//! IPv4 only. Nothing here touches a socket, a clock or a random source: the
-//! edge in [`node`] passes time in as `now_ms` and randomness in as bytes.
+//! The IPv4 and IPv6 DHTs are separate networks: one routing table per
+//! address family, `nodes` for IPv4 and `nodes6` for IPv6, the `want`
+//! argument to ask for either. Nothing here touches a socket, a clock or a
+//! random source: the edge in [`node`] passes time in as `now_ms` and
+//! randomness in as bytes.
 //!
-//! Sections, in order: constants, errors, node ids, compact encodings, KRPC
-//! messages, routing table, tokens, peer store, rate limiter, iterative lookup,
-//! saved state.
+//! Sections, in order: constants, errors, address families, node ids,
+//! compact encodings, KRPC messages, routing table, tokens, peer store, rate
+//! limiter, iterative lookup, saved state.
 #![cfg_attr(
     not(test),
     deny(
@@ -20,7 +24,7 @@ pub mod node;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bencode::Value;
 use sha1::{Digest, Sha1};
@@ -38,10 +42,16 @@ pub const ALPHA: usize = 3;
 pub const BUCKETS: usize = 160;
 /// Length of a node id.
 pub const ID_LEN: usize = 20;
-/// Length of one compact node info entry: id, IPv4 address, port.
+/// Length of one IPv4 compact node info entry: id, address, port.
 pub const COMPACT_NODE_LEN: usize = 26;
-/// Length of one compact peer info entry: IPv4 address, port.
+/// Length of one IPv6 compact node info entry (`nodes6`): id, address, port.
+pub const COMPACT_NODE6_LEN: usize = 38;
+/// Length of one IPv4 compact peer info entry: address, port.
 pub const COMPACT_PEER_LEN: usize = 6;
+/// Length of one IPv6 compact peer info entry: address, port.
+pub const COMPACT_PEER6_LEN: usize = 18;
+/// Largest datagram we send (BEP 32: never more than 1024 bytes).
+pub const SEND_MAX: usize = 1024;
 /// A node is good if it answered us within this window.
 pub const GOOD_WINDOW_MS: u64 = 15 * 60 * 1000;
 /// Failed queries in a row after which a node is bad.
@@ -66,15 +76,17 @@ pub const VERSION_MAX: usize = 32;
 pub const PEER_TTL_MS: u64 = 30 * 60 * 1000;
 /// Info hashes the peer store tracks at most.
 pub const PEER_STORE_HASHES_MAX: usize = 2_000;
-/// Peers kept per info hash at most.
+/// Peers kept per info hash at most, both families together.
 pub const PEER_STORE_PEERS_MAX: usize = 200;
-/// Peers returned in one `get_peers` reply at most.
+/// IPv4 peers returned in one `get_peers` reply at most.
 pub const VALUES_MAX: usize = 50;
-/// Inbound query burst allowed per IP.
+/// IPv6 peers returned in one `get_peers` reply at most (keeps it under `SEND_MAX`).
+pub const VALUES6_MAX: usize = 32;
+/// Inbound query burst allowed per IPv4 address or IPv6 /64.
 pub const RATE_BURST: u64 = 50;
-/// Inbound queries per second allowed per IP, sustained.
+/// Inbound queries per second allowed per IPv4 address or IPv6 /64, sustained.
 pub const RATE_PER_SEC: u64 = 10;
-/// IPs the rate limiter tracks at most.
+/// Sources the rate limiter tracks at most.
 pub const RATE_IPS_MAX: usize = 8_192;
 /// Candidates a lookup keeps at most.
 pub const LOOKUP_CANDIDATES_MAX: usize = 256;
@@ -82,8 +94,8 @@ pub const LOOKUP_CANDIDATES_MAX: usize = 256;
 pub const LOOKUP_QUERIES_MAX: usize = 128;
 /// Distinct peers one lookup collects at most.
 pub const LOOKUP_PEERS_MAX: usize = 2_000;
-/// Largest saved routing table we read back.
-pub const STATE_MAX: usize = 64 * 1024;
+/// Largest saved state we read back.
+pub const STATE_MAX: usize = 128 * 1024;
 
 /// KRPC error code: generic error.
 pub const ERROR_GENERIC: i64 = 201;
@@ -121,6 +133,57 @@ impl fmt::Display for DhtError {
 }
 
 impl std::error::Error for DhtError {}
+
+// Address families
+
+/// IPv4 or IPv6: each has its own DHT, routing table and socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    /// The IPv4 DHT (BEP 5).
+    V4,
+    /// The IPv6 DHT (BEP 32).
+    V6,
+}
+
+impl Family {
+    /// The family of `addr`.
+    pub fn of(addr: &SocketAddr) -> Family {
+        match addr {
+            SocketAddr::V4(_) => Family::V4,
+            SocketAddr::V6(_) => Family::V6,
+        }
+    }
+
+    /// 0 for IPv4, 1 for IPv6: handy for per family arrays.
+    pub fn index(self) -> usize {
+        match self {
+            Family::V4 => 0,
+            Family::V6 => 1,
+        }
+    }
+
+    /// Most peers to put in one `get_peers` reply of this family.
+    pub fn values_max(self) -> usize {
+        match self {
+            Family::V4 => VALUES_MAX,
+            Family::V6 => VALUES6_MAX,
+        }
+    }
+}
+
+/// True for an address worth talking to: nonzero port; IPv4 not unspecified,
+/// broadcast or multicast; IPv6 not unspecified, multicast or IPv4 mapped.
+pub fn valid_addr(addr: &SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast(),
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none()
+        }
+    }
+}
 
 // Node ids
 
@@ -191,62 +254,95 @@ pub fn random_id_in_bucket(own: &NodeId, index: usize, random: [u8; ID_LEN]) -> 
     own.distance(&NodeId(dist))
 }
 
-/// True for an address worth talking to: nonzero port, not unspecified,
-/// broadcast or multicast.
-pub fn valid_addr(addr: &SocketAddrV4) -> bool {
-    let ip = addr.ip();
-    addr.port() != 0 && !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
-}
-
 // Compact encodings
 
-/// A node as it travels in `nodes`: id and IPv4 address.
+/// A node as it travels in `nodes` or `nodes6`: id and address.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CompactNode {
     /// The node's id.
     pub id: NodeId,
     /// Where it listens.
-    pub addr: SocketAddrV4,
+    pub addr: SocketAddr,
 }
 
-/// Compact peer info: 4 address bytes and 2 port bytes, big endian.
-pub fn encode_peer(addr: &SocketAddrV4) -> [u8; COMPACT_PEER_LEN] {
-    let [a, b, c, d] = addr.ip().octets();
-    let [p, q] = addr.port().to_be_bytes();
-    [a, b, c, d, p, q]
+/// Compact peer info: address then port, big endian. 6 bytes for IPv4,
+/// 18 for IPv6.
+pub fn encode_peer(addr: &SocketAddr) -> Vec<u8> {
+    let mut out = match addr.ip() {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out
 }
 
-/// Parses exactly 6 bytes of compact peer info.
-pub fn decode_peer(bytes: &[u8]) -> Option<SocketAddrV4> {
-    let [a, b, c, d, p, q] = <[u8; COMPACT_PEER_LEN]>::try_from(bytes).ok()?;
-    Some(SocketAddrV4::new(
-        Ipv4Addr::new(a, b, c, d),
-        u16::from_be_bytes([p, q]),
-    ))
+/// Parses 6 (IPv4) or 18 (IPv6) bytes of compact peer info.
+pub fn decode_peer(bytes: &[u8]) -> Option<SocketAddr> {
+    match bytes.len() {
+        COMPACT_PEER_LEN => {
+            let [a, b, c, d, p, q] = <[u8; COMPACT_PEER_LEN]>::try_from(bytes).ok()?;
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+                u16::from_be_bytes([p, q]),
+            ))
+        }
+        COMPACT_PEER6_LEN => {
+            let (ip, port) = bytes.split_at(16);
+            let ip = <[u8; 16]>::try_from(ip).ok()?;
+            let port = <[u8; 2]>::try_from(port).ok()?;
+            Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(ip)),
+                u16::from_be_bytes(port),
+            ))
+        }
+        _ => None,
+    }
 }
 
-/// Compact node info for a list of nodes, 26 bytes each.
+/// Compact IPv4 node info (`nodes`), 26 bytes each. IPv6 nodes are skipped.
 pub fn encode_nodes(nodes: &[CompactNode]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nodes.len() * COMPACT_NODE_LEN);
-    for n in nodes {
+    encode_family(nodes, Family::V4)
+}
+
+/// Compact IPv6 node info (`nodes6`), 38 bytes each. IPv4 nodes are skipped.
+pub fn encode_nodes6(nodes: &[CompactNode]) -> Vec<u8> {
+    encode_family(nodes, Family::V6)
+}
+
+fn encode_family(nodes: &[CompactNode], family: Family) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in nodes.iter().filter(|n| Family::of(&n.addr) == family) {
         out.extend_from_slice(&n.id.0);
         out.extend_from_slice(&encode_peer(&n.addr));
     }
     out
 }
 
-/// Parses compact node info. The length must be a multiple of 26.
+/// Parses compact IPv4 node info. The length must be a multiple of 26.
 pub fn decode_nodes(bytes: &[u8]) -> Result<Vec<CompactNode>, DhtError> {
-    if !bytes.len().is_multiple_of(COMPACT_NODE_LEN) {
-        return Err(DhtError::Malformed("nodes length"));
+    decode_family(bytes, COMPACT_NODE_LEN, "nodes")
+}
+
+/// Parses compact IPv6 node info (`nodes6`). The length must be a multiple of 38.
+pub fn decode_nodes6(bytes: &[u8]) -> Result<Vec<CompactNode>, DhtError> {
+    decode_family(bytes, COMPACT_NODE6_LEN, "nodes6")
+}
+
+fn decode_family(
+    bytes: &[u8],
+    entry: usize,
+    what: &'static str,
+) -> Result<Vec<CompactNode>, DhtError> {
+    if !bytes.len().is_multiple_of(entry) {
+        return Err(DhtError::Malformed(what));
     }
     bytes
-        .chunks_exact(COMPACT_NODE_LEN)
+        .chunks_exact(entry)
         .map(|chunk| {
             let (id, addr) = chunk.split_at(ID_LEN);
             Ok(CompactNode {
-                id: NodeId::from_slice(id).ok_or(DhtError::Malformed("nodes"))?,
-                addr: decode_peer(addr).ok_or(DhtError::Malformed("nodes"))?,
+                id: NodeId::from_slice(id).ok_or(DhtError::Malformed(what))?,
+                addr: decode_peer(addr).ok_or(DhtError::Malformed(what))?,
             })
         })
         .collect()
@@ -276,6 +372,27 @@ pub enum Body {
     Error(ErrorBody),
 }
 
+/// The BEP 32 `want` argument: which node lists the asker wants back.
+/// Unknown strings in the list are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Want {
+    /// `n4`: wants `nodes`.
+    pub n4: bool,
+    /// `n6`: wants `nodes6`.
+    pub n6: bool,
+}
+
+impl Want {
+    /// What to send back: the explicit `want`, or without one, the node list
+    /// of the family the query arrived on.
+    pub fn resolve(want: Option<Want>, arrived_on: Family) -> Want {
+        want.unwrap_or(Want {
+            n4: arrived_on == Family::V4,
+            n6: arrived_on == Family::V6,
+        })
+    }
+}
+
 /// The four BEP 5 queries. `id` is always the sender's node id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
@@ -290,6 +407,8 @@ pub enum Query {
         id: NodeId,
         /// The id looked for.
         target: NodeId,
+        /// BEP 32 `want`, if sent.
+        want: Option<Want>,
     },
     /// `get_peers`.
     GetPeers {
@@ -297,6 +416,8 @@ pub enum Query {
         id: NodeId,
         /// Torrent looked for.
         info_hash: InfoHash,
+        /// BEP 32 `want`, if sent.
+        want: Option<Want>,
     },
     /// `announce_peer`.
     AnnouncePeer {
@@ -333,6 +454,14 @@ impl Query {
             Query::AnnouncePeer { .. } => "announce_peer",
         }
     }
+
+    /// The `want` argument, for `find_node` and `get_peers`.
+    pub fn want(&self) -> Option<Want> {
+        match self {
+            Query::FindNode { want, .. } | Query::GetPeers { want, .. } => *want,
+            _ => None,
+        }
+    }
 }
 
 /// A response. Which fields are set depends on the query it answers.
@@ -340,10 +469,12 @@ impl Query {
 pub struct Response {
     /// Responder id.
     pub id: NodeId,
-    /// `nodes`, for `find_node` and `get_peers`.
+    /// `nodes`: IPv4 nodes, for `find_node` and `get_peers`.
     pub nodes: Option<Vec<CompactNode>>,
-    /// `values`, for `get_peers`. IPv6 entries are dropped on decode.
-    pub values: Option<Vec<SocketAddrV4>>,
+    /// `nodes6`: IPv6 nodes, for `find_node` and `get_peers` (BEP 32).
+    pub nodes6: Option<Vec<CompactNode>>,
+    /// `values`, for `get_peers`: 6 byte IPv4 and 18 byte IPv6 peers, possibly mixed.
+    pub values: Option<Vec<SocketAddr>>,
     /// `token`, for `get_peers`.
     pub token: Option<Vec<u8>>,
 }
@@ -361,6 +492,17 @@ fn id_value(id: &NodeId) -> Value {
     Value::Bytes(id.0.to_vec())
 }
 
+fn want_value(want: &Want) -> Value {
+    let mut list = Vec::new();
+    if want.n4 {
+        list.push(Value::from("n4"));
+    }
+    if want.n6 {
+        list.push(Value::from("n6"));
+    }
+    Value::List(list)
+}
+
 /// Encodes a KRPC message to bencode.
 pub fn encode(msg: &Message) -> Vec<u8> {
     let mut top = BTreeMap::new();
@@ -374,6 +516,9 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             top.insert(b"q".to_vec(), Value::from(q.method()));
             let mut a = BTreeMap::new();
             a.insert(b"id".to_vec(), id_value(&q.id()));
+            if let Some(want) = q.want() {
+                a.insert(b"want".to_vec(), want_value(&want));
+            }
             match q {
                 Query::Ping { .. } => {}
                 Query::FindNode { target, .. } => {
@@ -406,10 +551,13 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             if let Some(nodes) = &r.nodes {
                 d.insert(b"nodes".to_vec(), Value::Bytes(encode_nodes(nodes)));
             }
+            if let Some(nodes6) = &r.nodes6 {
+                d.insert(b"nodes6".to_vec(), Value::Bytes(encode_nodes6(nodes6)));
+            }
             if let Some(values) = &r.values {
                 let list = values
                     .iter()
-                    .map(|p| Value::Bytes(encode_peer(p).to_vec()))
+                    .map(|p| Value::Bytes(encode_peer(p)))
                     .collect();
                 d.insert(b"values".to_vec(), Value::List(list));
             }
@@ -470,6 +618,21 @@ fn id_field(dict: &Value, key: &'static str) -> Result<NodeId, DhtError> {
         .ok_or(DhtError::Malformed(key))
 }
 
+/// `want` is a list of strings; unknown strings are ignored, and a `want`
+/// that is not a list is treated as absent.
+fn want_field(a: &Value) -> Option<Want> {
+    let list = a.get(b"want")?.as_list()?;
+    let mut want = Want::default();
+    for item in list {
+        match item.as_bytes() {
+            Some(b"n4") => want.n4 = true,
+            Some(b"n6") => want.n6 = true,
+            _ => {}
+        }
+    }
+    Some(want)
+}
+
 fn decode_query(root: &Value) -> Result<Query, DhtError> {
     let q = root
         .get(b"q")
@@ -485,10 +648,12 @@ fn decode_query(root: &Value) -> Result<Query, DhtError> {
         b"find_node" => Ok(Query::FindNode {
             id,
             target: id_field(a, "target")?,
+            want: want_field(a),
         }),
         b"get_peers" => Ok(Query::GetPeers {
             id,
             info_hash: InfoHash(id_field(a, "info_hash")?.0),
+            want: want_field(a),
         }),
         b"announce_peer" => {
             let info_hash = InfoHash(id_field(a, "info_hash")?.0);
@@ -530,10 +695,16 @@ fn decode_response(r: &Value) -> Result<Response, DhtError> {
         )?),
         None => None,
     };
+    let nodes6 = match r.get(b"nodes6") {
+        Some(v) => Some(decode_nodes6(
+            v.as_bytes().ok_or(DhtError::Malformed("nodes6"))?,
+        )?),
+        None => None,
+    };
     let values = match r.get(b"values") {
         Some(v) => {
             let list = v.as_list().ok_or(DhtError::Malformed("values"))?;
-            // IPv6 (18 byte) and other odd entries are skipped, not fatal.
+            // Hybrid lists are legal (BEP 32); entries of other lengths are skipped.
             Some(
                 list.iter()
                     .filter_map(|item| item.as_bytes().and_then(decode_peer))
@@ -554,6 +725,7 @@ fn decode_response(r: &Value) -> Result<Response, DhtError> {
     Ok(Response {
         id,
         nodes,
+        nodes6,
         values,
         token,
     })
@@ -631,7 +803,7 @@ pub enum Insert {
     Inserted,
     /// Already present; times updated.
     Updated,
-    /// Our own id, a bad address, or an id or address clash.
+    /// Our own id, a bad address, the wrong family, or an id or address clash.
     Ignored,
     /// Bucket full of good or questionable nodes. The node went to the
     /// replacement cache; `ping` lists questionable nodes to check now.
@@ -705,19 +877,22 @@ struct Bucket {
     last_changed_ms: u64,
 }
 
-/// Kademlia routing table: 160 buckets of up to 8 nodes, indexed by the
-/// number of leading zero bits of the XOR distance to our own id.
+/// Kademlia routing table for one address family: 160 buckets of up to 8
+/// nodes, indexed by the number of leading zero bits of the XOR distance to
+/// our own id. Nodes of the other family are ignored.
 #[derive(Debug, Clone)]
 pub struct RoutingTable {
     own: NodeId,
+    family: Family,
     buckets: Vec<Bucket>,
 }
 
 impl RoutingTable {
-    /// An empty table for `own`.
-    pub fn new(own: NodeId, now_ms: u64) -> Self {
+    /// An empty table for `own` in `family`.
+    pub fn new(own: NodeId, family: Family, now_ms: u64) -> Self {
         Self {
             own,
+            family,
             buckets: (0..BUCKETS)
                 .map(|_| Bucket {
                     last_changed_ms: now_ms,
@@ -730,6 +905,11 @@ impl RoutingTable {
     /// Our own id.
     pub fn own_id(&self) -> NodeId {
         self.own
+    }
+
+    /// The address family this table holds.
+    pub fn family(&self) -> Family {
+        self.family
     }
 
     /// Nodes in the table, whatever their state.
@@ -761,7 +941,7 @@ impl RoutingTable {
     /// A known id at a new address is ignored (first address wins), and so
     /// is a new id at an address another id already holds.
     pub fn heard(&mut self, node: CompactNode, heard: Heard, now_ms: u64) -> Insert {
-        if node.id == self.own || !valid_addr(&node.addr) {
+        if node.id == self.own || !valid_addr(&node.addr) || Family::of(&node.addr) != self.family {
             return Insert::Ignored;
         }
         if self
@@ -826,7 +1006,7 @@ impl RoutingTable {
 
     /// Records a failed query to `addr`. A node that turns bad is replaced
     /// by the newest node in its bucket's replacement cache, if any.
-    pub fn failed(&mut self, addr: SocketAddrV4, now_ms: u64) {
+    pub fn failed(&mut self, addr: SocketAddr, now_ms: u64) {
         for bucket in &mut self.buckets {
             if let Some(e) = bucket.entries.iter_mut().find(|e| e.node.addr == addr) {
                 e.fails = e.fails.saturating_add(1);
@@ -896,19 +1076,13 @@ impl RoutingTable {
         good.extend(rest);
         good
     }
-
-    /// Our id and the nodes worth keeping, as bencode. Read back with
-    /// [`decode_state`].
-    pub fn encode_state(&self, now_ms: u64) -> Vec<u8> {
-        encode_state(&self.own, &self.nodes_for_save(now_ms))
-    }
 }
 
 // Tokens
 
-/// `get_peers` tokens: SHA-1 of a secret and the asker's IP, truncated to 8
-/// bytes. The secret rotates every five minutes and the previous one is still
-/// accepted, so a token lives five to ten minutes.
+/// `get_peers` tokens: SHA-1 of a secret and the asker's IP (4 or 16 bytes),
+/// truncated to 8 bytes. The secret rotates every five minutes and the
+/// previous one is still accepted, so a token lives five to ten minutes.
 #[derive(Debug, Clone)]
 pub struct Tokens {
     current: [u8; 20],
@@ -939,13 +1113,13 @@ impl Tokens {
     }
 
     /// The token for `ip` under the current secret.
-    pub fn issue(&self, ip: Ipv4Addr) -> Vec<u8> {
+    pub fn issue(&self, ip: IpAddr) -> Vec<u8> {
         make_token(&self.current, ip).to_vec()
     }
 
     /// True if `token` was issued to `ip` and has not expired. Without
     /// rotation, tokens die after two periods anyway.
-    pub fn check(&self, ip: Ipv4Addr, token: &[u8], now_ms: u64) -> bool {
+    pub fn check(&self, ip: IpAddr, token: &[u8], now_ms: u64) -> bool {
         let age = now_ms.saturating_sub(self.rotated_ms);
         if age < 2 * TOKEN_ROTATE_MS && token == make_token(&self.current, ip).as_slice() {
             return true;
@@ -957,10 +1131,13 @@ impl Tokens {
     }
 }
 
-fn make_token(secret: &[u8; 20], ip: Ipv4Addr) -> [u8; TOKEN_LEN] {
+fn make_token(secret: &[u8; 20], ip: IpAddr) -> [u8; TOKEN_LEN] {
     let mut h = Sha1::new();
     h.update(secret);
-    h.update(ip.octets());
+    match ip {
+        IpAddr::V4(ip) => h.update(ip.octets()),
+        IpAddr::V6(ip) => h.update(ip.octets()),
+    }
     let digest = h.finalize();
     let mut out = [0u8; TOKEN_LEN];
     for (o, d) in out.iter_mut().zip(digest.iter()) {
@@ -974,7 +1151,7 @@ fn make_token(secret: &[u8; 20], ip: Ipv4Addr) -> [u8; TOKEN_LEN] {
 /// Peers announced to us with `announce_peer`, capped and expiring.
 #[derive(Debug, Clone, Default)]
 pub struct PeerStore {
-    map: HashMap<InfoHash, Vec<(SocketAddrV4, u64)>>,
+    map: HashMap<InfoHash, Vec<(SocketAddr, u64)>>,
 }
 
 impl PeerStore {
@@ -985,7 +1162,7 @@ impl PeerStore {
 
     /// Records `peer` for `info_hash`. When the hash is full, the oldest
     /// peer makes room. Returns false when the store holds too many hashes.
-    pub fn announce(&mut self, info_hash: InfoHash, peer: SocketAddrV4, now_ms: u64) -> bool {
+    pub fn announce(&mut self, info_hash: InfoHash, peer: SocketAddr, now_ms: u64) -> bool {
         if !self.map.contains_key(&info_hash) && self.map.len() >= PEER_STORE_HASHES_MAX {
             self.expire(now_ms);
             if self.map.len() >= PEER_STORE_HASHES_MAX {
@@ -1010,21 +1187,23 @@ impl PeerStore {
         true
     }
 
-    /// Up to `max` live peers for `info_hash`, from a window that starts at
-    /// a position chosen by `random`, so repeated askers see different peers.
+    /// Up to `max` live `family` peers for `info_hash`, from a window that
+    /// starts at a position chosen by `random`, so repeated askers see
+    /// different peers. BEP 32: a reply carries peers of its own family only.
     pub fn peers(
         &self,
         info_hash: &InfoHash,
+        family: Family,
         now_ms: u64,
         max: usize,
         random: u64,
-    ) -> Vec<SocketAddrV4> {
+    ) -> Vec<SocketAddr> {
         let Some(list) = self.map.get(info_hash) else {
             return Vec::new();
         };
-        let live: Vec<SocketAddrV4> = list
+        let live: Vec<SocketAddr> = list
             .iter()
-            .filter(|(_, t)| now_ms.saturating_sub(*t) < PEER_TTL_MS)
+            .filter(|(a, t)| Family::of(a) == family && now_ms.saturating_sub(*t) < PEER_TTL_MS)
             .map(|(a, _)| *a)
             .collect();
         if live.is_empty() {
@@ -1060,12 +1239,24 @@ impl PeerStore {
 
 // Rate limiter
 
-/// Per IP token bucket for inbound queries: `RATE_BURST` at once,
-/// `RATE_PER_SEC` sustained, at most `RATE_IPS_MAX` IPs tracked.
+/// Per source token bucket for inbound queries: `RATE_BURST` at once,
+/// `RATE_PER_SEC` sustained, at most `RATE_IPS_MAX` sources tracked. An
+/// IPv4 source is one address; an IPv6 source is one /64, since a single
+/// host usually owns a whole /64.
 #[derive(Debug, Clone, Default)]
 pub struct RateLimiter {
     // Tokens in thousandths, and when they were last refilled.
-    map: HashMap<Ipv4Addr, (u64, u64)>,
+    map: HashMap<IpAddr, (u64, u64)>,
+}
+
+/// The rate limiting key of `ip`: itself for IPv4, its /64 for IPv6.
+pub fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(
+            u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+        )),
+    }
 }
 
 impl RateLimiter {
@@ -1075,15 +1266,16 @@ impl RateLimiter {
     }
 
     /// Takes one query token for `ip`. False means drop the query.
-    pub fn allow(&mut self, ip: Ipv4Addr, now_ms: u64) -> bool {
-        if !self.map.contains_key(&ip) && self.map.len() >= RATE_IPS_MAX {
+    pub fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
+        let key = rate_key(ip);
+        if !self.map.contains_key(&key) && self.map.len() >= RATE_IPS_MAX {
             self.prune(now_ms);
             if self.map.len() >= RATE_IPS_MAX {
                 return false;
             }
         }
         let full = RATE_BURST * 1000;
-        let (tokens, last) = self.map.entry(ip).or_insert((full, now_ms));
+        let (tokens, last) = self.map.entry(key).or_insert((full, now_ms));
         let refill = now_ms.saturating_sub(*last).saturating_mul(RATE_PER_SEC);
         *tokens = tokens.saturating_add(refill).min(full);
         *last = now_ms;
@@ -1095,7 +1287,7 @@ impl RateLimiter {
         }
     }
 
-    /// Forgets IPs whose bucket has refilled completely.
+    /// Forgets sources whose bucket has refilled completely.
     pub fn prune(&mut self, now_ms: u64) {
         let full = RATE_BURST * 1000;
         self.map.retain(|_, (tokens, last)| {
@@ -1104,12 +1296,12 @@ impl RateLimiter {
         });
     }
 
-    /// IPs tracked.
+    /// Sources tracked.
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    /// True when no IP is tracked.
+    /// True when no source is tracked.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -1142,27 +1334,31 @@ struct Candidate {
     token: Option<Vec<u8>>,
 }
 
-/// Iterative Kademlia lookup as a state machine. Call [`Lookup::next_queries`]
-/// and send them, then feed [`Lookup::on_reply`] and [`Lookup::on_failure`]
-/// (timeouts and errors) until [`Lookup::is_done`]. Keeps `ALPHA` queries in
-/// flight and stops when the `K` closest live candidates have all answered.
+/// Iterative Kademlia lookup in one address family, as a state machine. Call
+/// [`Lookup::next_queries`] and send them, then feed [`Lookup::on_reply`] and
+/// [`Lookup::on_failure`] (timeouts and errors) until [`Lookup::is_done`].
+/// Keeps `ALPHA` queries in flight and stops when the `K` closest live
+/// candidates have all answered. Candidates come from `nodes` in an IPv4
+/// lookup and `nodes6` in an IPv6 one; peers of either family are collected.
 #[derive(Debug, Clone)]
 pub struct Lookup {
     target: NodeId,
     kind: LookupKind,
+    family: Family,
     own: NodeId,
     cands: Vec<Candidate>,
-    peers: HashSet<SocketAddrV4>,
+    peers: HashSet<SocketAddr>,
     queried: usize,
     in_flight: usize,
 }
 
 impl Lookup {
-    /// A lookup for `target`. `own` is never queried.
-    pub fn new(target: NodeId, kind: LookupKind, own: NodeId) -> Self {
+    /// A lookup for `target` among `family` nodes. `own` is never queried.
+    pub fn new(target: NodeId, kind: LookupKind, family: Family, own: NodeId) -> Self {
         Self {
             target,
             kind,
+            family,
             own,
             cands: Vec::new(),
             peers: HashSet::new(),
@@ -1179,6 +1375,11 @@ impl Lookup {
     /// The query kind.
     pub fn kind(&self) -> LookupKind {
         self.kind
+    }
+
+    /// The address family searched.
+    pub fn family(&self) -> Family {
+        self.family
     }
 
     /// Queries sent so far.
@@ -1201,12 +1402,13 @@ impl Lookup {
         self.peers.len()
     }
 
-    /// Adds candidates. Duplicates (by id or address), our own id and bad
-    /// addresses are skipped; the farthest idle candidates fall off past
-    /// `LOOKUP_CANDIDATES_MAX`.
+    /// Adds candidates. Other families, duplicates (by id or address), our
+    /// own id and bad addresses are skipped; the farthest idle candidates
+    /// fall off past `LOOKUP_CANDIDATES_MAX`.
     pub fn add_nodes(&mut self, nodes: &[CompactNode]) {
         for n in nodes {
             if n.id == self.own
+                || Family::of(&n.addr) != self.family
                 || !valid_addr(&n.addr)
                 || self
                     .cands
@@ -1277,7 +1479,7 @@ impl Lookup {
 
     /// Feeds a reply from `from`. Returns peers not seen before. Replies from
     /// nodes we are not waiting on are ignored.
-    pub fn on_reply(&mut self, from: SocketAddrV4, resp: &Response) -> Vec<SocketAddrV4> {
+    pub fn on_reply(&mut self, from: SocketAddr, resp: &Response) -> Vec<SocketAddr> {
         let Some(c) = self
             .cands
             .iter_mut()
@@ -1288,7 +1490,11 @@ impl Lookup {
         c.state = CandState::Replied;
         c.token = resp.token.clone();
         self.in_flight = self.in_flight.saturating_sub(1);
-        if let Some(nodes) = &resp.nodes {
+        let nodes = match self.family {
+            Family::V4 => &resp.nodes,
+            Family::V6 => &resp.nodes6,
+        };
+        if let Some(nodes) = nodes {
             self.add_nodes(nodes);
         }
         let mut fresh = Vec::new();
@@ -1308,7 +1514,7 @@ impl Lookup {
     }
 
     /// Feeds a timeout or an error reply from `from`.
-    pub fn on_failure(&mut self, from: SocketAddrV4) {
+    pub fn on_failure(&mut self, from: SocketAddr) {
         if let Some(c) = self
             .cands
             .iter_mut()
@@ -1343,16 +1549,29 @@ impl Lookup {
 
 // Saved state
 
-/// Bencodes our id and a node list: `d2:id20:...5:nodes<compact>e`.
-pub fn encode_state(own: &NodeId, nodes: &[CompactNode]) -> Vec<u8> {
+/// What `dht.dat` holds: our node id (shared by both families, as BEP 32
+/// suggests) and the nodes worth keeping from each routing table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedState {
+    /// Our node id.
+    pub id: NodeId,
+    /// IPv4 nodes.
+    pub nodes: Vec<CompactNode>,
+    /// IPv6 nodes.
+    pub nodes6: Vec<CompactNode>,
+}
+
+/// Bencodes saved state: `d2:id20:...5:nodes<compact>6:nodes6<compact>e`.
+pub fn encode_state(state: &SavedState) -> Vec<u8> {
     bencode::encode(&Value::dict([
-        ("id", Value::Bytes(own.0.to_vec())),
-        ("nodes", Value::Bytes(encode_nodes(nodes))),
+        ("id", Value::Bytes(state.id.0.to_vec())),
+        ("nodes", Value::Bytes(encode_nodes(&state.nodes))),
+        ("nodes6", Value::Bytes(encode_nodes6(&state.nodes6))),
     ]))
 }
 
-/// Reads back [`encode_state`]: our id and the saved nodes.
-pub fn decode_state(buf: &[u8]) -> Result<(NodeId, Vec<CompactNode>), DhtError> {
+/// Reads back [`encode_state`]. `nodes6` may be missing (IPv4 only state).
+pub fn decode_state(buf: &[u8]) -> Result<SavedState, DhtError> {
     if buf.len() > STATE_MAX {
         return Err(DhtError::TooLarge(buf.len()));
     }
@@ -1363,7 +1582,11 @@ pub fn decode_state(buf: &[u8]) -> Result<(NodeId, Vec<CompactNode>), DhtError> 
             .and_then(Value::as_bytes)
             .ok_or(DhtError::Malformed("nodes"))?,
     )?;
-    Ok((id, nodes))
+    let nodes6 = match root.get(b"nodes6") {
+        Some(v) => decode_nodes6(v.as_bytes().ok_or(DhtError::Malformed("nodes6"))?)?,
+        None => Vec::new(),
+    };
+    Ok(SavedState { id, nodes, nodes6 })
 }
 
 #[cfg(test)]
@@ -1405,8 +1628,8 @@ mod tests {
         NodeId(*s)
     }
 
-    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port)
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
     }
 
     // KRPC
@@ -1448,6 +1671,7 @@ mod tests {
             Body::Query(Query::FindNode {
                 id: id(b"abcdefghij0123456789"),
                 target: id(b"mnopqrstuvwxyz123456"),
+                want: None,
             })
         );
 
@@ -1491,7 +1715,7 @@ mod tests {
     #[test]
     fn bep5_placeholder_nodes_are_rejected() {
         let raw = b"d1:rd2:id20:0123456789abcdefghij5:nodes9:def456...e1:t2:aa1:y1:re";
-        assert_eq!(decode(raw), Err(DhtError::Malformed("nodes length")));
+        assert_eq!(decode(raw), Err(DhtError::Malformed("nodes")));
     }
 
     #[test]
@@ -1502,7 +1726,273 @@ mod tests {
         let Body::Response(r) = m.body else {
             panic!("not a response")
         };
-        assert_eq!(r.values.map(|v| v.len()), Some(1));
+        // A hybrid list (BEP 32): one IPv4 and one IPv6 peer.
+        let values = r.values.unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(values[0].is_ipv4() && values[1].is_ipv6());
+        assert_eq!(values[1].port(), u16::from_be_bytes(*b"gh"));
+    }
+
+    // BEP 32. The BEP gives no example packets, so these follow the BEP 5
+    // examples with the BEP 32 fields added.
+
+    fn node6_bytes() -> Vec<u8> {
+        let mut b = b"mnopqrstuvwxyz123456".to_vec();
+        b.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        b.extend_from_slice(&6881u16.to_be_bytes());
+        b
+    }
+
+    fn peer6_bytes() -> Vec<u8> {
+        let mut b = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)
+            .octets()
+            .to_vec();
+        b.extend_from_slice(&51413u16.to_be_bytes());
+        b
+    }
+
+    fn cat(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    fn bep32_examples() -> Vec<Vec<u8>> {
+        let n4 = cat(&[b"26:", &nodes_26()]);
+        let n6 = cat(&[b"38:", &node6_bytes()]);
+        let p6 = cat(&[b"18:", &peer6_bytes()]);
+        vec![
+            b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wantl2:n42:n6ee1:q9:find_node1:t2:aa1:y1:qe".to_vec(),
+            b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234564:wantl2:n6ee1:q9:get_peers1:t2:aa1:y1:qe".to_vec(),
+            cat(&[b"d1:rd2:id20:0123456789abcdefghij5:nodes", &n4, b"6:nodes6", &n6, b"e1:t2:aa1:y1:re"]),
+            cat(&[b"d1:rd2:id20:0123456789abcdefghij6:nodes6", &n6, b"5:token8:aoeusnthe1:t2:aa1:y1:re"]),
+            cat(&[b"d1:rd2:id20:abcdefghij01234567895:token8:aoeusnth6:valuesl", &p6, b"ee1:t2:aa1:y1:re"]),
+            cat(&[b"d1:rd2:id20:abcdefghij01234567895:token8:aoeusnth6:valuesl6:axje.u", &p6, b"ee1:t2:aa1:y1:re"]),
+        ]
+    }
+
+    #[test]
+    fn bep32_packets_round_trip_byte_for_byte() {
+        for packet in bep32_examples() {
+            let msg = decode(&packet)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&packet)));
+            assert_eq!(encode(&msg), packet, "{}", String::from_utf8_lossy(&packet));
+        }
+    }
+
+    #[test]
+    fn bep32_packets_decode_to_the_right_fields() {
+        let ex = bep32_examples();
+        let m = decode(&ex[0]).unwrap();
+        assert_eq!(
+            m.body,
+            Body::Query(Query::FindNode {
+                id: id(b"abcdefghij0123456789"),
+                target: id(b"mnopqrstuvwxyz123456"),
+                want: Some(Want { n4: true, n6: true }),
+            })
+        );
+        let Body::Query(q) = decode(&ex[1]).unwrap().body else {
+            panic!("not a query")
+        };
+        assert_eq!(
+            q.want(),
+            Some(Want {
+                n4: false,
+                n6: true
+            })
+        );
+
+        let Body::Response(r) = decode(&ex[2]).unwrap().body else {
+            panic!("not a response")
+        };
+        assert_eq!(r.nodes.as_ref().map(Vec::len), Some(1));
+        let six = r.nodes6.unwrap();
+        assert_eq!(
+            six,
+            vec![CompactNode {
+                id: id(b"mnopqrstuvwxyz123456"),
+                addr: "[2001:db8::1]:6881".parse().unwrap(),
+            }]
+        );
+
+        let Body::Response(r) = decode(&ex[4]).unwrap().body else {
+            panic!("not a response")
+        };
+        assert_eq!(r.values, Some(vec!["[2001:db8::2]:51413".parse().unwrap()]));
+    }
+
+    #[test]
+    fn want_parsing_and_defaults() {
+        // Unknown strings are ignored; a want that is not a list is ignored.
+        let odd = b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wantl2:n52:n6ee1:q9:find_node1:t2:aa1:y1:qe";
+        let Body::Query(q) = decode(odd).unwrap().body else {
+            panic!("not a query")
+        };
+        assert_eq!(
+            q.want(),
+            Some(Want {
+                n4: false,
+                n6: true
+            })
+        );
+        let not_list = b"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz1234564:wanti1ee1:q9:find_node1:t2:aa1:y1:qe";
+        let Body::Query(q) = decode(not_list).unwrap().body else {
+            panic!("not a query")
+        };
+        assert_eq!(q.want(), None);
+        // ping and announce_peer carry no want.
+        assert_eq!(
+            Query::Ping {
+                id: NodeId([1; 20])
+            }
+            .want(),
+            None
+        );
+
+        let both = Want { n4: true, n6: true };
+        assert_eq!(
+            Want::resolve(None, Family::V4),
+            Want {
+                n4: true,
+                n6: false
+            }
+        );
+        assert_eq!(
+            Want::resolve(None, Family::V6),
+            Want {
+                n4: false,
+                n6: true
+            }
+        );
+        assert_eq!(Want::resolve(Some(both), Family::V4), both);
+        assert_eq!(
+            Want::resolve(Some(Want::default()), Family::V6),
+            Want::default()
+        );
+    }
+
+    #[test]
+    fn nodes6_round_trip_and_family_split() {
+        let mut rng = Rng::new(32);
+        let v6: Vec<CompactNode> = (0..8).map(|_| random_node6(&mut rng)).collect();
+        let v4: Vec<CompactNode> = (0..8).map(|_| random_node(&mut rng)).collect();
+        let bytes = encode_nodes6(&v6);
+        assert_eq!(bytes.len(), 8 * COMPACT_NODE6_LEN);
+        assert_eq!(decode_nodes6(&bytes), Ok(v6.clone()));
+        let mixed: Vec<CompactNode> = v4.iter().chain(v6.iter()).copied().collect();
+        assert_eq!(encode_nodes(&mixed), encode_nodes(&v4));
+        assert_eq!(encode_nodes6(&mixed), bytes);
+        assert_eq!(
+            decode_nodes6(&bytes[..37]),
+            Err(DhtError::Malformed("nodes6"))
+        );
+        let p: SocketAddr = "[2001:db8::7]:65535".parse().unwrap();
+        assert_eq!(encode_peer(&p).len(), COMPACT_PEER6_LEN);
+        assert_eq!(decode_peer(&encode_peer(&p)), Some(p));
+        assert_eq!(decode_peer(&[0; 17]), None);
+    }
+
+    #[test]
+    fn ipv6_tokens() {
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        let b: IpAddr = "2001:db8::2".parse().unwrap();
+        let v4: IpAddr = "32.1.13.184".parse().unwrap();
+        let t = Tokens::new([5; 20], 0);
+        let tok = t.issue(a);
+        assert!(t.check(a, &tok, 10));
+        assert!(!t.check(b, &tok, 10));
+        assert!(!t.check(v4, &tok, 10));
+        assert!(!t.check(a, &t.issue(v4), 10));
+        assert!(!t.check(a, &tok, 2 * TOKEN_ROTATE_MS));
+    }
+
+    #[test]
+    fn peer_store_answers_per_family() {
+        let mut s = PeerStore::new();
+        let h = InfoHash([3; 20]);
+        let p4 = v4(10, 0, 0, 1, 1);
+        let p6: SocketAddr = "[2001:db8::1]:1".parse().unwrap();
+        s.announce(h, p4, 0);
+        s.announce(h, p6, 0);
+        assert_eq!(s.peers(&h, Family::V4, 0, 10, 0), vec![p4]);
+        assert_eq!(s.peers(&h, Family::V6, 0, 10, 0), vec![p6]);
+    }
+
+    #[test]
+    fn rate_limit_groups_ipv6_by_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_key(a), rate_key(b));
+        assert_ne!(rate_key(a), rate_key(c));
+        let mut r = RateLimiter::new();
+        for _ in 0..RATE_BURST {
+            assert!(r.allow(a, 0));
+        }
+        assert!(!r.allow(b, 0));
+        assert!(r.allow(c, 0));
+    }
+
+    #[test]
+    fn largest_replies_fit_in_1024_bytes() {
+        let mut rng = Rng::new(1024);
+        let full_id = NodeId([0xff; 20]);
+        let nodes = Response {
+            id: full_id,
+            nodes: Some((0..K).map(|_| random_node(&mut rng)).collect()),
+            nodes6: Some((0..K).map(|_| random_node6(&mut rng)).collect()),
+            token: Some(vec![0; TOKEN_LEN]),
+            ..Response::default()
+        };
+        let values6 = Response {
+            id: full_id,
+            values: Some(
+                (0..VALUES6_MAX)
+                    .map(|_| random_node6(&mut rng).addr)
+                    .collect(),
+            ),
+            token: Some(vec![0; TOKEN_LEN]),
+            ..Response::default()
+        };
+        let values4 = Response {
+            id: full_id,
+            values: Some(
+                (0..VALUES_MAX)
+                    .map(|_| random_node(&mut rng).addr)
+                    .collect(),
+            ),
+            token: Some(vec![0; TOKEN_LEN]),
+            ..Response::default()
+        };
+        for body in [nodes, values6, values4] {
+            let m = Message {
+                t: vec![0xff; 2],
+                v: Some(b"WP\x00\x01".to_vec()),
+                body: Body::Response(body),
+            };
+            assert!(encode(&m).len() <= SEND_MAX, "{}", encode(&m).len());
+        }
+    }
+
+    #[test]
+    fn ipv6_lookup_follows_nodes6_only() {
+        let mut rng = Rng::new(66);
+        let target = NodeId([0x42; 20]);
+        let mut l = Lookup::new(target, LookupKind::GetPeers, Family::V6, NodeId([0; 20]));
+        let seed = random_node6(&mut rng);
+        l.add_nodes(&[random_node(&mut rng), seed]);
+        assert_eq!(l.next_queries(), vec![seed]);
+        let n6 = random_node6(&mut rng);
+        let peer4 = v4(192, 0, 2, 9, 1);
+        let resp = Response {
+            id: seed.id,
+            nodes: Some(vec![random_node(&mut rng)]),
+            nodes6: Some(vec![n6]),
+            values: Some(vec![peer4]),
+            token: Some(b"t".to_vec()),
+        };
+        // Peers of any family are kept; candidates only from nodes6.
+        assert_eq!(l.on_reply(seed.addr, &resp), vec![peer4]);
+        assert_eq!(l.next_queries(), vec![n6]);
     }
 
     #[test]
@@ -1552,7 +2042,28 @@ mod tests {
         rng.fill(&mut ip);
         CompactNode {
             id: NodeId(idb),
-            addr: SocketAddrV4::new(Ipv4Addr::from(ip), rng.below(65536) as u16),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), rng.below(65536) as u16),
+        }
+    }
+
+    fn random_node6(rng: &mut Rng) -> CompactNode {
+        let mut idb = [0u8; 20];
+        rng.fill(&mut idb);
+        let mut ip = [0u8; 16];
+        rng.fill(&mut ip);
+        CompactNode {
+            id: NodeId(idb),
+            addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), rng.below(65536) as u16),
+        }
+    }
+
+    fn random_want(rng: &mut Rng) -> Option<Want> {
+        match rng.below(4) {
+            0 => None,
+            _ => Some(Want {
+                n4: rng.below(2) == 1,
+                n6: rng.below(2) == 1,
+            }),
         }
     }
 
@@ -1568,10 +2079,12 @@ mod tests {
             1 => Body::Query(Query::FindNode {
                 id: n(rng),
                 target: n(rng),
+                want: random_want(rng),
             }),
             2 => Body::Query(Query::GetPeers {
                 id: n(rng),
                 info_hash: InfoHash(n(rng).0),
+                want: random_want(rng),
             }),
             3 => Body::Query(Query::AnnouncePeer {
                 id: n(rng),
@@ -1590,7 +2103,18 @@ mod tests {
                 Body::Response(Response {
                     id: n(rng),
                     nodes: opt(rng).then(|| (0..count).map(|_| random_node(rng)).collect()),
-                    values: opt(rng).then(|| (0..count).map(|_| random_node(rng).addr).collect()),
+                    nodes6: opt(rng).then(|| (0..count).map(|_| random_node6(rng)).collect()),
+                    values: opt(rng).then(|| {
+                        (0..count)
+                            .map(|_| {
+                                if rng.below(2) == 1 {
+                                    random_node6(rng).addr
+                                } else {
+                                    random_node(rng).addr
+                                }
+                            })
+                            .collect()
+                    }),
                     token: opt(rng).then(|| rbytes(rng, 20)),
                 })
             }
@@ -1616,7 +2140,10 @@ mod tests {
     #[test]
     fn random_datagrams_never_panic() {
         let mut rng = Rng::new(0xD47);
-        let examples = bep5_examples();
+        let examples: Vec<Vec<u8>> = bep5_examples()
+            .into_iter()
+            .chain(bep32_examples())
+            .collect();
         for i in 0..20_000 {
             let buf = if i % 2 == 0 {
                 let len = rng.below(300) as usize;
@@ -1697,7 +2224,7 @@ mod tests {
 
     #[test]
     fn insertion_and_updates() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         assert_eq!(t.heard(far(1), Heard::Response, 0), Insert::Inserted);
         assert_eq!(t.heard(far(1), Heard::Query, 5), Insert::Updated);
         assert_eq!(t.len(), 1);
@@ -1722,7 +2249,7 @@ mod tests {
 
     #[test]
     fn node_states_follow_time() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         t.heard(far(1), Heard::Response, 1_000);
         t.heard(far(2), Heard::Query, 1_000);
         assert_eq!(t.get(&far(1).id).unwrap().state(1_000), NodeState::Good);
@@ -1748,7 +2275,7 @@ mod tests {
 
     #[test]
     fn full_bucket_of_good_nodes_rejects_newcomers() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         for i in 1..=K as u8 {
             assert_eq!(t.heard(far(i), Heard::Response, 0), Insert::Inserted);
         }
@@ -1762,7 +2289,7 @@ mod tests {
 
     #[test]
     fn full_bucket_pings_questionable_and_replaces_on_failure() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         for i in 1..=K as u8 {
             t.heard(far(i), Heard::Query, 0);
         }
@@ -1784,7 +2311,7 @@ mod tests {
 
     #[test]
     fn bad_nodes_are_evicted_by_newcomers() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         for i in 1..=K as u8 {
             t.heard(far(i), Heard::Response, 0);
         }
@@ -1801,7 +2328,7 @@ mod tests {
     fn closest_search_orders_by_distance_and_skips_bad() {
         let mut rng = Rng::new(11);
         let own = NodeId(rng.bytes(20).try_into().unwrap());
-        let mut t = RoutingTable::new(own, 0);
+        let mut t = RoutingTable::new(own, Family::V4, 0);
         let mut all = Vec::new();
         for _ in 0..500 {
             let n = random_node(&mut rng);
@@ -1830,7 +2357,7 @@ mod tests {
 
     #[test]
     fn stale_buckets_come_up_for_refresh_once() {
-        let mut t = RoutingTable::new(NodeId([0; 20]), 0);
+        let mut t = RoutingTable::new(NodeId([0; 20]), Family::V4, 0);
         t.heard(far(1), Heard::Response, 0);
         assert!(t.take_stale_buckets(REFRESH_MS - 1).is_empty());
         assert_eq!(t.take_stale_buckets(REFRESH_MS), vec![159]);
@@ -1841,16 +2368,37 @@ mod tests {
     fn state_round_trip() {
         let mut rng = Rng::new(21);
         let own = NodeId(rng.bytes(20).try_into().unwrap());
-        let mut t = RoutingTable::new(own, 0);
+        let mut t = RoutingTable::new(own, Family::V4, 0);
         for _ in 0..100 {
             t.heard(random_node(&mut rng), Heard::Response, 0);
         }
         t.heard(random_node(&mut rng), Heard::Query, 0);
-        let bytes = t.encode_state(0);
-        let (id, nodes) = decode_state(&bytes).unwrap();
-        assert_eq!(id, own);
-        assert_eq!(nodes, t.nodes_for_save(0));
-        assert_eq!(nodes.len(), t.len());
+        let mut t6 = RoutingTable::new(own, Family::V6, 0);
+        for _ in 0..100 {
+            t6.heard(random_node6(&mut rng), Heard::Response, 0);
+            // Wrong family: ignored.
+            assert_eq!(
+                t6.heard(random_node(&mut rng), Heard::Response, 0),
+                Insert::Ignored
+            );
+        }
+        let state = SavedState {
+            id: own,
+            nodes: t.nodes_for_save(0),
+            nodes6: t6.nodes_for_save(0),
+        };
+        assert_eq!(state.nodes.len(), t.len());
+        assert_eq!(state.nodes6.len(), t6.len());
+        assert!(!state.nodes6.is_empty());
+        assert_eq!(decode_state(&encode_state(&state)), Ok(state.clone()));
+        // IPv4 only state from before BEP 32 support still loads.
+        let old = bencode::encode(&Value::dict([
+            ("id", Value::Bytes(own.0.to_vec())),
+            ("nodes", Value::Bytes(encode_nodes(&state.nodes))),
+        ]));
+        let loaded = decode_state(&old).unwrap();
+        assert_eq!(loaded.nodes, state.nodes);
+        assert!(loaded.nodes6.is_empty());
         assert!(decode_state(b"de").is_err());
     }
 
@@ -1858,8 +2406,8 @@ mod tests {
 
     #[test]
     fn tokens_valid_expired_and_wrong_ip() {
-        let ip = Ipv4Addr::new(1, 2, 3, 4);
-        let other = Ipv4Addr::new(1, 2, 3, 5);
+        let ip = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+        let other = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 5));
         let mut t = Tokens::new([1; 20], 0);
         let tok = t.issue(ip);
         assert_eq!(tok.len(), TOKEN_LEN);
@@ -1889,14 +2437,17 @@ mod tests {
         let h = InfoHash([7; 20]);
         for i in 0..PEER_STORE_PEERS_MAX + 10 {
             let ip = Ipv4Addr::from(0x0a00_0000 + i as u32);
-            assert!(s.announce(h, SocketAddrV4::new(ip, 1), i as u64));
+            assert!(s.announce(h, SocketAddr::new(IpAddr::V4(ip), 1), i as u64));
         }
-        let all = s.peers(&h, 1_000, usize::MAX, 0);
+        let all = s.peers(&h, Family::V4, 1_000, usize::MAX, 0);
         assert_eq!(all.len(), PEER_STORE_PEERS_MAX);
         // The oldest made room.
         assert!(!all.contains(&v4(10, 0, 0, 0, 1)));
-        assert_eq!(s.peers(&h, 1_000, VALUES_MAX, 12345).len(), VALUES_MAX);
-        assert!(s.peers(&h, 1_000 + PEER_TTL_MS, 10, 0).len() < 10);
+        assert_eq!(
+            s.peers(&h, Family::V4, 1_000, VALUES_MAX, 12345).len(),
+            VALUES_MAX
+        );
+        assert!(s.peers(&h, Family::V4, 1_000 + PEER_TTL_MS, 10, 0).len() < 10);
         s.expire(10_000 + PEER_TTL_MS);
         assert!(s.is_empty());
 
@@ -1913,12 +2464,12 @@ mod tests {
     #[test]
     fn rate_limiter_bursts_then_refills() {
         let mut r = RateLimiter::new();
-        let ip = Ipv4Addr::new(9, 9, 9, 9);
+        let ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
         for _ in 0..RATE_BURST {
             assert!(r.allow(ip, 0));
         }
         assert!(!r.allow(ip, 0));
-        assert!(r.allow(Ipv4Addr::new(9, 9, 9, 8), 0));
+        assert!(r.allow(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 8)), 0));
         assert!(!r.allow(ip, 50));
         assert!(r.allow(ip, 1_000 / RATE_PER_SEC));
         r.prune(1_000_000);
@@ -1939,7 +2490,7 @@ mod tests {
             let nodes: Vec<CompactNode> = (0..size)
                 .map(|i| CompactNode {
                     id: NodeId(rng.bytes(20).try_into().unwrap()),
-                    addr: SocketAddrV4::new(Ipv4Addr::from(0x0a00_0001 + i as u32), 6881),
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0001 + i as u32)), 6881),
                 })
                 .collect();
             let known = nodes
@@ -1957,7 +2508,7 @@ mod tests {
             Self { nodes, known }
         }
 
-        fn reply(&self, addr: SocketAddrV4, target: &NodeId, values: &[SocketAddrV4]) -> Response {
+        fn reply(&self, addr: SocketAddr, target: &NodeId, values: &[SocketAddr]) -> Response {
             let i = self.nodes.iter().position(|n| n.addr == addr).unwrap();
             let mut k = self.known[i].clone();
             k.sort_by_key(|n| n.id.distance(target));
@@ -1967,6 +2518,7 @@ mod tests {
                 nodes: Some(k),
                 values: (!values.is_empty()).then(|| values.to_vec()),
                 token: Some(vec![i as u8]),
+                ..Response::default()
             }
         }
 
@@ -1984,7 +2536,7 @@ mod tests {
         let net = Net::new(&mut rng, 300);
         let target = NodeId(rng.bytes(20).try_into().unwrap());
         let own = NodeId([0; 20]);
-        let mut l = Lookup::new(target, LookupKind::FindNode, own);
+        let mut l = Lookup::new(target, LookupKind::FindNode, Family::V4, own);
         l.add_nodes(&net.nodes[..3]);
         let mut rounds = 0;
         while !l.is_done() {
@@ -2008,10 +2560,10 @@ mod tests {
         let target = NodeId(rng.bytes(20).try_into().unwrap());
         let truth = net.true_closest(&target, K + 1);
         let dead = truth[0].addr;
-        let holders: Vec<SocketAddrV4> = truth[1..4].iter().map(|n| n.addr).collect();
+        let holders: Vec<SocketAddr> = truth[1..4].iter().map(|n| n.addr).collect();
         let peer = v4(192, 0, 2, 1, 51413);
 
-        let mut l = Lookup::new(target, LookupKind::GetPeers, NodeId([0; 20]));
+        let mut l = Lookup::new(target, LookupKind::GetPeers, Family::V4, NodeId([0; 20]));
         l.add_nodes(&net.nodes[..3]);
         let mut found = Vec::new();
         while !l.is_done() {
@@ -2041,7 +2593,7 @@ mod tests {
     #[test]
     fn lookup_ignores_unsolicited_replies_and_own_id() {
         let own = NodeId([1; 20]);
-        let mut l = Lookup::new(NodeId([2; 20]), LookupKind::FindNode, own);
+        let mut l = Lookup::new(NodeId([2; 20]), LookupKind::FindNode, Family::V4, own);
         l.add_nodes(&[CompactNode {
             id: own,
             addr: v4(1, 1, 1, 1, 1),
@@ -2073,7 +2625,12 @@ mod tests {
     #[test]
     fn lookup_caps_candidates() {
         let mut rng = Rng::new(4);
-        let mut l = Lookup::new(NodeId([0; 20]), LookupKind::FindNode, NodeId([9; 20]));
+        let mut l = Lookup::new(
+            NodeId([0; 20]),
+            LookupKind::FindNode,
+            Family::V4,
+            NodeId([9; 20]),
+        );
         let many: Vec<CompactNode> = (0..1_000).map(|_| random_node(&mut rng)).collect();
         l.add_nodes(&many);
         assert_eq!(l.cands.len(), LOOKUP_CANDIDATES_MAX);
