@@ -634,3 +634,128 @@ async fn upload_cap_holds() {
     shutdown(a).await;
     shutdown(b).await;
 }
+
+/// A fake peer on `[::1]` that offers metadata of `size` bytes and answers
+/// every ut_metadata request with garbage. Counts the requests it answered.
+async fn metadata_liar(
+    ih: waypoint_core::id::InfoHash,
+    size: usize,
+) -> Option<(SocketAddr, std::sync::Arc<AtomicU32>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("[::1]:0").await.ok()?;
+    let addr = l.local_addr().unwrap();
+    let served = std::sync::Arc::new(AtomicU32::new(0));
+    let counter = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if s.read_exact(&mut hs).await.is_err() || hs[0] != 19 {
+                    return;
+                }
+                let mut out = hs.to_vec();
+                out[20..28].copy_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+                out[28..48].copy_from_slice(ih.as_bytes());
+                out[48..68].copy_from_slice(b"-XX0001-metadataliar");
+                let ext = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{size}ee");
+                out.extend_from_slice(&(ext.len() as u32 + 2).to_be_bytes());
+                out.extend_from_slice(&[20, 0]);
+                out.extend_from_slice(ext.as_bytes());
+                if s.write_all(&out).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    // Extended message for our ut_metadata id 3: a request.
+                    if body.len() > 2 && body[0] == 20 && body[1] == 3 {
+                        let text = String::from_utf8_lossy(&body[2..]).into_owned();
+                        let piece: usize = text
+                            .split("5:piecei")
+                            .nth(1)
+                            .and_then(|r| r.split('e').next())
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                        let len = size.saturating_sub(piece * 16384).min(16384);
+                        // Answer a little late, so the honest seeder takes
+                        // part in the same round.
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let head = format!("d8:msg_typei1e5:piecei{piece}e10:total_sizei{size}ee");
+                        let mut msg = ((head.len() + len + 2) as u32).to_be_bytes().to_vec();
+                        msg.extend_from_slice(&[20, 1]);
+                        msg.extend_from_slice(head.as_bytes());
+                        msg.extend(std::iter::repeat_n(0x5Au8, len));
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        if s.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Some((addr, served))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_liar_does_not_stall_a_magnet() {
+    // Long file names make the info dictionary span several metadata pieces,
+    // so the liar and the honest seeder share a round.
+    let mut rng = Rng::new(13);
+    let mut tb = TorrentBuilder::new("liar").piece_length(16 * 1024);
+    for i in 0..120 {
+        let name = format!("{i:03}-{}.bin", "x".repeat(200));
+        tb = tb.file(&[&name], rng.bytes(500));
+    }
+    let built = tb.build();
+    let size = built.info_bytes.len();
+    assert!(size > 16 * 1024, "{size}");
+    let Some((liar, served)) = metadata_liar(built.info_hash, size).await else {
+        eprintln!("skipped: this host has no IPv6 loopback for the fake peer");
+        return;
+    };
+    let (a, id) = seeder("liar", &built, Encryption::Prefer).await;
+    let b = node_with(
+        "liar-b",
+        |s| {
+            s.encryption = Encryption::Prefer;
+            s.bind_address = None;
+        },
+        OutTransport::Tcp,
+    )
+    .await;
+    let uri = format!(
+        "magnet:?xt=urn:btih:{}&x.pe={liar}",
+        built.info_hash.to_hex()
+    );
+    b.e.send(EngineCommand::Add {
+        source: LoadedSource::Magnet(magnet::parse(&uri).unwrap()),
+        subdir: None,
+        paused: false,
+    })
+    .await
+    .unwrap();
+    // The liar is asked first; its answer comes after the honest seeder
+    // joined and was asked for the other piece, so one round mixes both.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    connect(&b, id, &a).await;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "liar", &b.root(), &[]);
+    assert!(
+        served.load(Ordering::Relaxed) > 0,
+        "the liar was never asked"
+    );
+    assert!(b.view(id).peers.iter().all(|p| p.addr != liar));
+    shutdown(a).await;
+    shutdown(b).await;
+}

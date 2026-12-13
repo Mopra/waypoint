@@ -71,6 +71,12 @@ const DHT_INTERVAL_MS: u64 = 15 * 60_000;
 const SNUB_MS: u64 = 60_000;
 /// A ut_metadata request not answered in this time is asked elsewhere.
 const METADATA_TIMEOUT_MS: u64 = 20_000;
+/// A peer that rejected or ignored a metadata request is asked again after this.
+const METADATA_RETRY_MS: u64 = 30_000;
+/// A metadata request unanswered this long may be sent to a second peer too.
+const METADATA_DUP_MS: u64 = 5_000;
+/// Metadata pieces kept from failed rounds.
+const META_SUSPECTS_MAX: usize = 4096;
 /// Numwant in announces.
 const NUMWANT: u32 = 50;
 /// Haves remembered for a peer before metadata arrives.
@@ -225,7 +231,9 @@ struct PeerConn {
     /// When we last took a ut_pex message from this peer.
     pex_recv_ms: Option<u64>,
     meta_request: Option<(u32, u64)>,
-    meta_rejected: bool,
+    /// No metadata request to this peer before this time (after a reject or
+    /// a timeout).
+    meta_retry_ms: u64,
 }
 
 #[derive(Default)]
@@ -249,6 +257,13 @@ struct TrackerState {
     seeders: Option<u32>,
     leechers: Option<u32>,
     peers: u32,
+}
+
+/// Who sent one metadata piece, and the SHA-1 of what they sent.
+#[derive(Debug, Clone, Copy)]
+struct MetaPiece {
+    ip: IpAddr,
+    hash: [u8; 20],
 }
 
 /// A piece being assembled in memory, reserved in full when it is opened.
@@ -305,7 +320,15 @@ pub(crate) struct Torrent {
     last_choke_ms: u64,
     rechoke: bool,
     meta_asm: Option<MetadataAssembler>,
-    meta_from: HashSet<PeerKey>,
+    /// This round: metadata piece to who sent it and the SHA-1 of what they sent.
+    meta_from: HashMap<u32, MetaPiece>,
+    /// Pieces from rounds whose result failed the info hash, judged against
+    /// the copy that passes.
+    meta_suspects: Vec<(u32, MetaPiece)>,
+    /// After a failed round with several senders: fetch the whole metadata
+    /// from one peer at a time, so a failure names the liar.
+    meta_solo_mode: bool,
+    meta_solo: Option<PeerKey>,
     trackers: Vec<TrackerState>,
     announcing: bool,
     next_announce_ms: u64,
@@ -530,7 +553,10 @@ impl Torrent {
             last_choke_ms: 0,
             rechoke: false,
             meta_asm: None,
-            meta_from: HashSet::new(),
+            meta_from: HashMap::new(),
+            meta_suspects: Vec::new(),
+            meta_solo_mode: false,
+            meta_solo: None,
             trackers: Vec::new(),
             announcing: false,
             next_announce_ms: 0,
@@ -1282,7 +1308,7 @@ impl Torrent {
             pex_last_ms: None,
             pex_recv_ms: None,
             meta_request: None,
-            meta_rejected: false,
+            meta_retry_ms: 0,
         };
         if !est.incoming {
             let e = self.book.entry(addr).or_default();
@@ -1308,7 +1334,6 @@ impl Torrent {
         if let Some(r) = self.ready.as_mut() {
             r.picker.peer_gone(key);
         }
-        self.meta_from.remove(&key);
         let now = self.now();
         let seed = p.bitfield.as_ref().is_some_and(Bitfield::is_complete);
         if !p.incoming
@@ -1789,26 +1814,47 @@ impl Torrent {
             p.listen_addr = Some(SocketAddr::new(p.addr.ip(), port));
         }
         p.ext = Some(h);
-        self.maybe_start_metadata(key);
         self.request_metadata();
         self.send_pex(key, true);
     }
 
-    fn maybe_start_metadata(&mut self, key: PeerKey) {
-        if self.ready.is_some() || self.meta_asm.is_some() {
+    /// A peer we may ask for metadata now: it offers ut_metadata with a
+    /// size, and is not waiting out a reject or timeout.
+    fn meta_size_of(p: &PeerConn, now: u64) -> Option<u64> {
+        let e = p.ext.as_ref()?;
+        e.id_for(UT_METADATA)?;
+        (p.meta_retry_ms <= now)
+            .then_some(e.metadata_size)
+            .flatten()
+    }
+
+    /// Keeps an assembler whose size some usable peer still offers; else
+    /// starts over with the size another usable peer offers.
+    fn ensure_assembler(&mut self, now: u64) {
+        if self.ready.is_some() {
             return;
         }
-        let Some(size) = self
+        let sizes: Vec<u64> = self
             .peers
-            .get(&key)
-            .and_then(|p| p.ext.as_ref())
-            .filter(|e| e.id_for(UT_METADATA).is_some())
-            .and_then(|e| e.metadata_size)
-        else {
+            .values()
+            .filter_map(|p| Self::meta_size_of(p, now))
+            .collect();
+        if let Some(asm) = &self.meta_asm
+            && sizes.contains(&asm.size())
+        {
             return;
-        };
-        if let Ok(asm) = MetadataAssembler::new(size) {
-            self.meta_asm = Some(asm);
+        }
+        if self.meta_asm.is_some() && sizes.is_empty() {
+            // Keep what we have until somebody can continue it.
+            return;
+        }
+        self.meta_asm = None;
+        self.meta_from.clear();
+        for size in sizes {
+            if let Ok(asm) = MetadataAssembler::new(size) {
+                self.meta_asm = Some(asm);
+                return;
+            }
         }
     }
 
@@ -1816,37 +1862,57 @@ impl Torrent {
         if self.ready.is_some() || !self.active() {
             return;
         }
+        let now = self.now();
+        self.ensure_assembler(now);
         let Some(asm) = self.meta_asm.as_ref() else {
             return;
         };
-        let now = self.now();
         let mut taken: HashSet<u32> = self
             .peers
             .values()
             .filter_map(|p| p.meta_request.map(|(i, _)| i))
             .collect();
+        // Pieces asked for long enough ago may be asked of a second peer.
+        let slow: HashSet<u32> = self
+            .peers
+            .values()
+            .filter_map(|p| p.meta_request)
+            .filter(|(_, t)| now.saturating_sub(*t) >= METADATA_DUP_MS)
+            .map(|(i, _)| i)
+            .collect();
         let size = asm.size();
         let count = asm.piece_count();
         let missing: Vec<u32> = (0..count).filter(|i| !asm.has(*i)).collect();
-        for p in self.peers.values_mut() {
-            if p.meta_request.is_some() || p.meta_rejected {
+        if self.meta_solo_mode {
+            let usable = |k: &PeerKey| {
+                self.peers
+                    .get(k)
+                    .is_some_and(|p| Self::meta_size_of(p, now) == Some(size))
+            };
+            if !self.meta_solo.is_some_and(|k| usable(&k)) {
+                let mut keys: Vec<PeerKey> = self.peers.keys().copied().filter(usable).collect();
+                keys.sort_unstable();
+                self.meta_solo = keys.first().copied();
+            }
+        }
+        let solo = self.meta_solo.filter(|_| self.meta_solo_mode);
+        for (key, p) in self.peers.iter_mut() {
+            if p.meta_request.is_some() || Self::meta_size_of(p, now) != Some(size) {
                 continue;
             }
-            let Some(id) = p
-                .ext
-                .as_ref()
-                .filter(|e| e.metadata_size == Some(size))
-                .and_then(|e| e.id_for(UT_METADATA))
-            else {
+            if solo.is_some_and(|k| k != *key) {
+                continue;
+            }
+            let Some(id) = p.ext.as_ref().and_then(|e| e.id_for(UT_METADATA)) else {
                 continue;
             };
             let pick = missing
                 .iter()
                 .copied()
                 .find(|i| !taken.contains(i))
-                .or_else(|| missing.first().copied());
+                .or_else(|| missing.iter().copied().find(|i| slow.contains(i)));
             let Some(piece) = pick else {
-                break;
+                continue;
             };
             taken.insert(piece);
             p.meta_request = Some((piece, now));
@@ -1883,9 +1949,10 @@ impl Torrent {
                 });
             }
             MetadataMsg::Reject { .. } => {
+                let now = self.now();
                 if let Some(p) = self.peers.get_mut(&key) {
                     p.meta_request = None;
-                    p.meta_rejected = true;
+                    p.meta_retry_ms = now + METADATA_RETRY_MS;
                 }
                 self.request_metadata();
             }
@@ -1894,27 +1961,62 @@ impl Torrent {
                 total_size,
                 data,
             } => {
-                if let Some(p) = self.peers.get_mut(&key) {
-                    p.meta_request = None;
-                }
+                let ip = match self.peers.get_mut(&key) {
+                    Some(p) => {
+                        p.meta_request = None;
+                        p.addr.ip()
+                    }
+                    None => return,
+                };
                 let Some(asm) = self.meta_asm.as_mut() else {
                     return;
                 };
-                if total_size != asm.size() || asm.insert(piece, &data).is_err() {
+                if total_size != asm.size() {
+                    // Another size than the round we run: not usable here.
+                    self.request_metadata();
+                    return;
+                }
+                let fresh = !asm.has(piece);
+                if asm.insert(piece, &data).is_err() {
                     self.close_peer(key);
                     return;
                 }
-                self.meta_from.insert(key);
+                if fresh {
+                    let hash = Sha1::digest(&data).into();
+                    self.meta_from.insert(piece, MetaPiece { ip, hash });
+                }
                 if asm.is_complete() {
                     let Some(asm) = self.meta_asm.take() else {
                         return;
                     };
                     match asm.finish(&self.ih) {
-                        Ok(bytes) => self.on_metadata(bytes).await,
+                        Ok(bytes) => {
+                            self.judge_metadata(&bytes);
+                            self.on_metadata(bytes).await;
+                        }
                         Err(_) => {
-                            for k in std::mem::take(&mut self.meta_from) {
-                                self.close_peer(k);
+                            let round: Vec<(u32, MetaPiece)> = self.meta_from.drain().collect();
+                            let senders: HashSet<IpAddr> =
+                                round.iter().map(|(_, m)| m.ip).collect();
+                            if senders.len() == 1 {
+                                // One sender for every piece: it lied.
+                                for ip in senders {
+                                    for _ in 0..limits::BAD_PIECES_BAN {
+                                        self.strike(ip);
+                                    }
+                                }
+                            } else {
+                                // Someone lied, we do not know who yet: keep
+                                // this round to judge once a copy passes.
+                                self.meta_suspects.extend(round);
+                                let excess =
+                                    self.meta_suspects.len().saturating_sub(META_SUSPECTS_MAX);
+                                self.meta_suspects.drain(..excess);
                             }
+                            // From now on one peer at a time.
+                            self.meta_solo_mode = true;
+                            self.meta_solo = None;
+                            self.request_metadata();
                         }
                     }
                 } else {
@@ -1922,6 +2024,25 @@ impl Torrent {
                 }
             }
         }
+    }
+
+    /// With the metadata verified: every peer that sent a piece in a failed
+    /// round that differs from the true copy is banned.
+    fn judge_metadata(&mut self, info_bytes: &[u8]) {
+        let mut liars = HashSet::new();
+        for (piece, m) in std::mem::take(&mut self.meta_suspects) {
+            let good: Option<[u8; 20]> =
+                ext::metadata_piece(info_bytes, piece).map(|d| Sha1::digest(d).into());
+            if good != Some(m.hash) {
+                liars.insert(m.ip);
+            }
+        }
+        for ip in liars {
+            for _ in 0..limits::BAD_PIECES_BAN {
+                self.strike(ip);
+            }
+        }
+        self.meta_from.clear();
     }
 
     async fn on_metadata(&mut self, info_bytes: Vec<u8>) {
@@ -2326,7 +2447,7 @@ impl Torrent {
                     .is_some_and(|(_, t)| now.saturating_sub(t) > METADATA_TIMEOUT_MS)
                 {
                     p.meta_request = None;
-                    p.meta_rejected = true;
+                    p.meta_retry_ms = now + METADATA_RETRY_MS;
                 }
             }
             self.request_metadata();
