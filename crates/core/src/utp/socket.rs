@@ -118,18 +118,54 @@ fn random_u64() -> u64 {
 }
 
 impl UtpSocket {
-    /// Bind a UDP socket and start the driver task. Needs a tokio runtime.
+    /// Bind a UDP socket and start the driver. Needs a tokio runtime.
+    ///
+    /// The driver runs on its own thread with a single threaded runtime, so
+    /// CPU heavy tasks on the caller's runtime (hashing, RC4) cannot delay
+    /// it: a late driver inflates the delay LEDBAT measures and lets the UDP
+    /// receive buffer overflow, which both shrink the window.
     pub async fn bind(addr: SocketAddr) -> io::Result<UtpSocket> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
-        let local = socket.local_addr()?;
-        let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner::default()),
-            notify: Notify::new(),
-            socket: socket.clone(),
-            local,
-            start: Instant::now(),
-        });
-        tokio::spawn(drive(shared.clone()));
+        let std_socket = std::net::UdpSocket::bind(addr)?;
+        std_socket.set_nonblocking(true)?;
+        let local = std_socket.local_addr()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("waypoint-utp".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let socket = match UdpSocket::from_std(std_socket) {
+                        Ok(s) => Arc::new(s),
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let shared = Arc::new(Shared {
+                        inner: Mutex::new(Inner::default()),
+                        notify: Notify::new(),
+                        socket,
+                        local,
+                        start: Instant::now(),
+                    });
+                    if tx.send(Ok(shared.clone())).is_err() {
+                        return;
+                    }
+                    drive(shared).await;
+                });
+            })?;
+        let shared = rx
+            .await
+            .map_err(|_| io::Error::other("uTP driver thread failed to start"))??;
         Ok(UtpSocket {
             _guard: Arc::new(HandleGuard(shared.clone())),
             shared,
