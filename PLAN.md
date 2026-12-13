@@ -49,7 +49,7 @@ These may come after version 1.0. They are listed so nobody builds them early.
 
 ## 2. Current state
 
-Checked on the working tree. Nothing is committed yet. Branch is `master`, renamed to `main` when the repo goes public (milestone 0).
+Checked on the working tree. The scaffold is committed and pushed to `Mopra/waypoint` on branch `main`.
 
 | Crate | What exists | What works | Tests |
 | --- | --- | --- | --- |
@@ -472,10 +472,10 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 | License decided as `MIT OR Apache-2.0`, `LICENSE-MIT` and `LICENSE-APACHE` added, workspace license and repository fields set | Done |
 | `.horadric/` added to `.gitignore` | Done |
 | README.md points at PLAN.md and has a License section | Done |
-| Check the tree for secrets and personal paths, commit `Cargo.lock`, first commit | In progress |
-| Rename `master` to `main` | In progress |
-| Create the public repo `Mopra/waypoint` and push `main` | In progress |
-| CI with GitHub Actions on Windows, Linux and macOS | In progress |
+| Check the tree for secrets and personal paths, commit `Cargo.lock`, first commit | Done |
+| Rename `master` to `main` | Done |
+| Create the public repo `Mopra/waypoint` and push `main` | Done |
+| CI with GitHub Actions on Windows, Linux and macOS | Done (build, test, clippy, fmt, audit). `cargo deny` and the weekly audit run remain |
 
 - **BEPs.** None.
 - **Tests.** Layering test passes on the empty modules. Fixture files load as bytes.
@@ -592,10 +592,10 @@ The owner decided to publish the repo now instead of at the last milestone. The 
 ### 9.1 Going public, in milestone 0
 
 1. **License. Done.** Dual licensed, `MIT OR Apache-2.0`, the Rust norm. Apache-2.0 adds a patent grant, MIT keeps it simple for everyone else. `LICENSE-MIT` and `LICENSE-APACHE` are in the repo root, and the workspace license field is set. README.md has a License section with the standard contribution clause.
-2. **Housekeeping. In progress.** `.horadric/` is in `.gitignore` (done). Commit `Cargo.lock`, because `wp` is a binary. Check the tree for secrets and personal paths before the first push.
-3. **Branch rename. In progress.** The local branch is `master` and the main branch is `main`. Rename before the first push: `git branch -m master main`.
-4. **Create the repo. In progress.** Public repo `waypoint` under the "Mopra" account, then push `main`. Turn on branch protection for `main` (CI must pass), private vulnerability reporting and Dependabot alerts. Add topics such as `bittorrent`, `rust`, `mcp`, `cli`.
-5. **CI with GitHub Actions. In progress.** On `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
+2. **Housekeeping. Done.** `.horadric/` is in `.gitignore` (done). Commit `Cargo.lock`, because `wp` is a binary. Check the tree for secrets and personal paths before the first push.
+3. **Branch rename. Done.** The local branch is `master` and the main branch is `main`. Rename before the first push: `git branch -m master main`.
+4. **Create the repo. Repo created and pushed. Still to do: branch protection, private vulnerability reporting, Dependabot alerts, topics.** Public repo `waypoint` under the "Mopra" account, then push `main`. Turn on branch protection for `main` (CI must pass), private vulnerability reporting and Dependabot alerts. Add topics such as `bittorrent`, `rust`, `mcp`, `cli`.
+5. **CI with GitHub Actions. Running and green. Still to do: `cargo deny check` and the weekly scheduled audit.** On `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
 
 ### 9.2 Release, in milestone 15
 
