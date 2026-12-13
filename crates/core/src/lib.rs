@@ -8,6 +8,7 @@
 pub mod app;
 pub mod dht;
 pub mod engine;
+pub mod id;
 pub mod limits;
 pub mod magnet;
 pub mod metainfo;
