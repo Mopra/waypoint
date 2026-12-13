@@ -256,6 +256,13 @@ impl Layout {
         let mut total: u64 = 0;
         for (path, len) in files {
             let safe = sanitise_path(path)?;
+            let first = safe
+                .iter()
+                .next()
+                .map(|c| c.to_string_lossy().to_lowercase());
+            if first.as_deref() == Some(PARTS_FILE_NAME) {
+                return Err(PathError::Conflict(safe.to_string_lossy().into_owned()));
+            }
             check_conflict(&safe, &mut seen_files, &mut seen_dirs)?;
             starts.push(total);
             total = total.checked_add(*len).ok_or(PathError::TooLarge)?;
@@ -346,6 +353,123 @@ impl Layout {
     pub fn files(&self) -> &[(PathBuf, u64)] {
         &self.files
     }
+
+    /// First and last piece (inclusive) that file `file` touches. `None` for
+    /// a zero length file or an index out of range.
+    pub fn file_pieces(&self, file: usize) -> Option<(u32, u32)> {
+        let (_, len) = self.files.get(file)?;
+        let start = *self.starts.get(file)?;
+        if *len == 0 {
+            return None;
+        }
+        let pl = u64::from(self.piece_length);
+        let first = u32::try_from(start / pl).ok()?;
+        let last = u32::try_from((start + len - 1) / pl).ok()?;
+        Some((first, last))
+    }
+
+    /// True when `piece` holds bytes of more than one file. Only such pieces
+    /// can mix wanted and skipped files.
+    pub fn is_boundary_piece(&self, piece: u32) -> bool {
+        self.spans(piece, 0, self.piece_size(piece)).len() > 1
+    }
+}
+
+/// Name of the side file, directly under the torrent directory, that holds
+/// the bytes of boundary pieces falling in skipped files. A torrent whose
+/// first path component has this name (any case) is refused by [`Layout::new`].
+pub const PARTS_FILE_NAME: &str = ".waypoint.parts";
+
+// File selection
+
+/// Download priority of one file.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum FilePriority {
+    /// Not wanted: the file is not created and its pieces are not requested.
+    Skip,
+    /// Wanted.
+    #[default]
+    Normal,
+    /// Wanted, picked before normal pieces.
+    High,
+}
+
+impl FilePriority {
+    /// Byte used in resume data: 0 skip, 1 normal, 2 high.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            FilePriority::Skip => 0,
+            FilePriority::Normal => 1,
+            FilePriority::High => 2,
+        }
+    }
+
+    /// Inverse of [`FilePriority::to_u8`].
+    pub fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(FilePriority::Skip),
+            1 => Some(FilePriority::Normal),
+            2 => Some(FilePriority::High),
+            _ => None,
+        }
+    }
+
+    /// True unless `Skip`.
+    pub fn is_wanted(self) -> bool {
+        self != FilePriority::Skip
+    }
+}
+
+/// Priority of file `index`; a missing entry counts as `Normal`.
+pub fn file_priority(files: &[FilePriority], index: usize) -> FilePriority {
+    files.get(index).copied().unwrap_or_default()
+}
+
+/// Per piece: `None` when every file it touches is skipped, otherwise the
+/// highest priority among the wanted files it touches. Missing entries in
+/// `files` count as `Normal`.
+pub fn piece_priorities(layout: &Layout, files: &[FilePriority]) -> Vec<Option<FilePriority>> {
+    let mut out = vec![None; layout.piece_count() as usize];
+    for i in 0..layout.files().len() {
+        let prio = file_priority(files, i);
+        if !prio.is_wanted() {
+            continue;
+        }
+        if let Some((first, last)) = layout.file_pieces(i) {
+            for slot in out
+                .iter_mut()
+                .skip(first as usize)
+                .take((last - first) as usize + 1)
+            {
+                if slot.is_none_or(|p| p < prio) {
+                    *slot = Some(prio);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The spans of `piece` (whole piece) that fall in skipped files.
+pub fn skipped_spans(layout: &Layout, files: &[FilePriority], piece: u32) -> Vec<Span> {
+    layout
+        .spans(piece, 0, layout.piece_size(piece))
+        .into_iter()
+        .filter(|s| !file_priority(files, s.file_index).is_wanted())
+        .collect()
 }
 
 /// Refuses two files with the same case folded path, and a file that is also a directory.
@@ -430,6 +554,9 @@ pub struct ResumeData {
     pub paused: bool,
     /// Subdirectory under the download root, if one was chosen.
     pub subdir: Option<String>,
+    /// Per file priority, same order as `files`. Resume data written before
+    /// file selection existed decodes as all `Normal`, one per entry of `files`.
+    pub file_priorities: Vec<FilePriority>,
 }
 
 fn u64_value(v: u64) -> Value {
@@ -470,6 +597,10 @@ impl ResumeData {
         if let Some(s) = &self.subdir {
             d.insert(b"subdir".to_vec(), Value::Bytes(s.as_bytes().to_vec()));
         }
+        d.insert(
+            b"file priorities".to_vec(),
+            Value::Bytes(self.file_priorities.iter().map(|p| p.to_u8()).collect()),
+        );
         bencode::encode(&Value::Dict(d))
     }
 
@@ -544,6 +675,16 @@ impl ResumeData {
                 Some(s.to_owned())
             }
         };
+        let file_priorities = match root.get(b"file priorities") {
+            None => vec![FilePriority::Normal; files.len()],
+            Some(v) => v
+                .as_bytes()
+                .ok_or(ResumeError::Invalid("file priorities"))?
+                .iter()
+                .map(|b| FilePriority::from_u8(*b))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(ResumeError::Invalid("file priorities"))?,
+        };
         Ok(Self {
             info_hash: InfoHash(hash),
             bitfield,
@@ -553,6 +694,7 @@ impl ResumeData {
             downloaded: get_u64(&root, "downloaded")?,
             paused,
             subdir,
+            file_priorities,
         })
     }
 }
@@ -819,7 +961,87 @@ mod tests {
             downloaded: 999,
             paused: true,
             subdir: Some("movies/2026".to_owned()),
+            file_priorities: vec![FilePriority::High, FilePriority::Skip, FilePriority::Normal],
         }
+    }
+
+    #[test]
+    fn resume_without_priorities_is_all_normal() {
+        let r = sample_resume();
+        let Value::Dict(mut d) = bencode::decode(&r.encode()).unwrap() else {
+            panic!("not a dict");
+        };
+        assert!(d.remove(&b"file priorities"[..]).is_some());
+        let old = bencode::encode(&Value::Dict(d));
+        let back = ResumeData::decode(&old).unwrap();
+        assert_eq!(back.file_priorities, vec![FilePriority::Normal; 3]);
+        assert_eq!(back.files, r.files);
+
+        let mut bad = r.clone();
+        bad.file_priorities.clear();
+        let mut bytes = bad.encode();
+        // `file priorities` is now `0:`; make it hold an invalid byte.
+        let at = bytes
+            .windows(17)
+            .position(|w| w == b"file priorities0:")
+            .unwrap();
+        bytes.splice(at + 15..at + 17, b"1:\x07".iter().copied());
+        assert_eq!(
+            ResumeData::decode(&bytes),
+            Err(ResumeError::Invalid("file priorities"))
+        );
+    }
+
+    #[test]
+    fn priorities_per_piece() {
+        use FilePriority::*;
+        // a[0..10] b[10..30] c[30..35], pieces of 8: 0..8 8..16 16..24 24..32 32..35
+        let l = layout(&[(&["a"], 10), (&["b"], 20), (&["c"], 5)], 8);
+        assert_eq!(l.file_pieces(0), Some((0, 1)));
+        assert_eq!(l.file_pieces(1), Some((1, 3)));
+        assert_eq!(l.file_pieces(2), Some((3, 4)));
+        assert_eq!(l.file_pieces(9), None);
+        assert!(l.is_boundary_piece(1));
+        assert!(!l.is_boundary_piece(2));
+        assert!(l.is_boundary_piece(3));
+
+        let p = piece_priorities(&l, &[Normal, Skip, High]);
+        assert_eq!(
+            p,
+            vec![Some(Normal), Some(Normal), None, Some(High), Some(High)]
+        );
+        assert_eq!(piece_priorities(&l, &[Skip, Skip, Skip]), vec![None; 5]);
+        // Missing entries count as normal.
+        assert_eq!(piece_priorities(&l, &[]), vec![Some(Normal); 5]);
+        assert_eq!(
+            skipped_spans(&l, &[Normal, Skip, High], 1),
+            vec![span(1, 0, 6)]
+        );
+        assert_eq!(
+            skipped_spans(&l, &[Normal, Skip, High], 3),
+            vec![span(1, 14, 6)]
+        );
+        assert!(skipped_spans(&l, &[Normal, Skip, High], 0).is_empty());
+
+        let zero = layout(&[(&["a"], 8), (&["z"], 0), (&["b"], 8)], 8);
+        assert_eq!(zero.file_pieces(1), None);
+        assert_eq!(
+            piece_priorities(&zero, &[Skip, High, Normal]),
+            vec![None, Some(Normal)]
+        );
+    }
+
+    #[test]
+    fn parts_file_name_is_reserved() {
+        assert!(matches!(
+            Layout::new(&[(s(&[".Waypoint.Parts"]), 1)], 16),
+            Err(PathError::Conflict(_))
+        ));
+        assert!(matches!(
+            Layout::new(&[(s(&[".waypoint.parts", "x"]), 1)], 16),
+            Err(PathError::Conflict(_))
+        ));
+        assert!(Layout::new(&[(s(&["d", ".waypoint.parts"]), 1)], 16).is_ok());
     }
 
     #[test]

@@ -341,3 +341,133 @@ fn symlink_out_of_root_is_refused() {
     assert!(Storage::open(&root, layout).is_err());
     assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"keep");
 }
+
+/// a[0..50] b[50..150] c[150..180] with 32 byte pieces: piece 1 straddles a/b,
+/// pieces 2 and 3 lie only in b, piece 4 straddles b/c.
+#[test]
+fn skipped_middle_file() {
+    use waypoint_core::storage::{FilePriority::*, ResumeData, piece_priorities};
+
+    let tmp = TempDir::new("skip");
+    let mut rng = Rng::new(11);
+    let built = TorrentBuilder::new("s")
+        .piece_length(32)
+        .file(&["a.bin"], rng.bytes(50))
+        .file(&["mid", "b.bin"], rng.bytes(100))
+        .file(&["c.bin"], rng.bytes(30))
+        .build();
+    let files: Vec<(Vec<String>, u64)> = built
+        .files
+        .iter()
+        .map(|(p, d)| (p.clone(), d.len() as u64))
+        .collect();
+    let prios = [Normal, Skip, Normal];
+    let hashes = Arc::new(built.pieces.clone());
+    let piece = |i: usize| &built.data[i * 32..((i + 1) * 32).min(built.data.len())];
+    let rt = runtime();
+
+    let layout = Layout::new(&files, 32).unwrap();
+    let wanted = piece_priorities(&layout, &prios);
+    assert_eq!(
+        wanted,
+        vec![
+            Some(Normal),
+            Some(Normal),
+            None,
+            None,
+            Some(Normal),
+            Some(Normal)
+        ]
+    );
+    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    assert!(tmp.path().join("a.bin").is_file());
+    assert!(tmp.path().join("c.bin").is_file());
+    assert!(!tmp.path().join("mid").exists());
+
+    for (i, w) in wanted.iter().enumerate() {
+        let r = storage.write_piece(i as u32, piece(i));
+        assert_eq!(r.is_ok(), w.is_some(), "piece {i}");
+    }
+    assert!(!tmp.path().join("mid").exists());
+    assert!(tmp.path().join(".waypoint.parts").is_file());
+
+    let bf = rt
+        .block_on(verify_all(storage.clone(), hashes.clone(), None))
+        .unwrap();
+    assert_eq!(bf.iter_set().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
+    // Boundary pieces read back whole, also in parts.
+    assert_eq!(storage.read(1, 0, 32).unwrap(), piece(1));
+    assert_eq!(storage.read(4, 0, 32).unwrap(), piece(4));
+    assert_eq!(storage.read(4, 10, 15).unwrap(), &piece(4)[10..25]);
+    assert_eq!(
+        storage.read(2, 0, 32).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(storage.file_stats().unwrap()[1], (0, 0));
+
+    // The parts file survives a reopen.
+    drop(storage);
+    let layout = Layout::new(&files, 32).unwrap();
+    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    let bf = rt
+        .block_on(verify_all(storage.clone(), hashes.clone(), None))
+        .unwrap();
+    assert_eq!(bf.iter_set().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
+
+    // Unskip: the file is created and the held bytes move into it.
+    storage.set_priorities(&[Normal, High, Normal]).unwrap();
+    assert_eq!(storage.priorities().unwrap(), vec![Normal, High, Normal]);
+    let b_path = tmp.path().join("mid").join("b.bin");
+    let b = std::fs::read(&b_path).unwrap();
+    assert_eq!(b.len(), 100);
+    assert_eq!(&b[..14], &built.data[50..64]); // from piece 1
+    assert_eq!(&b[78..], &built.data[128..150]); // from piece 4
+    storage.write_piece(2, piece(2)).unwrap();
+    storage.write_piece(3, piece(3)).unwrap();
+    assert_eq!(std::fs::read(&b_path).unwrap(), &built.data[50..150]);
+    let bf = rt
+        .block_on(verify_all(storage.clone(), hashes.clone(), None))
+        .unwrap();
+    assert!(bf.is_complete());
+
+    // Skipping again keeps the data, and a reopen with Skip still uses the file.
+    storage.set_priorities(&prios).unwrap();
+    assert!(b_path.is_file());
+    drop(storage);
+    let layout = Layout::new(&files, 32).unwrap();
+    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    let bf = rt
+        .block_on(verify_all(storage.clone(), hashes, None))
+        .unwrap();
+    assert!(bf.is_complete());
+
+    // Resume data carries the priorities.
+    let resume = ResumeData {
+        info_hash: built.info_hash,
+        bitfield: bf.as_bytes().to_vec(),
+        piece_count: bf.len(),
+        files: storage.file_stats().unwrap(),
+        uploaded: 1,
+        downloaded: 2,
+        paused: false,
+        subdir: None,
+        file_priorities: prios.to_vec(),
+    };
+    assert_eq!(ResumeData::decode(&resume.encode()).unwrap(), resume);
+
+    storage.delete_files().unwrap();
+    assert!(!tmp.path().exists());
+}
+
+#[test]
+fn priorities_must_match_file_count() {
+    use waypoint_core::storage::FilePriority::*;
+    let tmp = TempDir::new("prio-count");
+    let layout = Layout::new(&[(strings(&["a"]), 4), (strings(&["b"]), 4)], 4).unwrap();
+    assert!(Storage::open_with_priorities(tmp.path(), layout.clone(), &[Normal]).is_err());
+    let storage = Storage::open_with_priorities(tmp.path(), layout, &[Normal, Skip]).unwrap();
+    assert!(storage.set_priorities(&[Normal]).is_err());
+    // A piece wholly in a skipped file is refused.
+    assert!(storage.write_piece(1, b"abcd").is_err());
+    assert!(!storage.verify_piece(1, &[0; 20]).unwrap());
+}
