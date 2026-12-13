@@ -2,7 +2,8 @@
 //! randomised round trips and hostile input.
 
 use bencode::{
-    Error, MAX_DEPTH, Value, decode, decode_prefix, encode, encode_into, raw_dict_value,
+    COST_PER_INPUT_BYTE, Error, MAX_DECODE_COST, MAX_DEPTH, MIN_DECODE_BUDGET, Value, decode,
+    decode_prefix, encode, encode_into, raw_dict_value,
 };
 use std::collections::BTreeMap;
 
@@ -205,6 +206,7 @@ fn error_display_and_offset() {
         Error::TrailingData(4),
         Error::DepthExceeded(5),
         Error::DuplicateKey(6),
+        Error::TooManyValues(7),
     ];
     for (i, e) in errors.iter().enumerate() {
         assert_eq!(e.offset(), i + 1);
@@ -443,4 +445,78 @@ fn fixtures_round_trip() {
         let info = raw_dict_value(&bytes, b"info").unwrap().unwrap();
         assert_eq!(encode(&decode(info).unwrap()), info);
     }
+}
+
+// Memory budget
+
+/// Wraps `count` copies of `item` in one list.
+fn list_of(item: &[u8], count: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(item.len() * count + 2);
+    v.push(b'l');
+    for _ in 0..count {
+        v.extend_from_slice(item);
+    }
+    v.push(b'e');
+    v
+}
+
+#[test]
+fn empty_lists_32_mib_hit_value_budget() {
+    let input = list_of(b"le", 16 * 1024 * 1024);
+    let Err(Error::TooManyValues(at)) = decode(&input) else {
+        panic!("expected TooManyValues");
+    };
+    // Every value costs at least 32 estimated bytes, so the number of values built
+    // before stopping is bounded by the budget: at most MAX_DECODE_COST / 32 of them,
+    // each 2 input bytes long.
+    let values_built = (at - 1) / 2;
+    assert!(values_built <= MAX_DECODE_COST / 32, "{values_built}");
+    assert!(values_built >= MAX_DECODE_COST / 32 - 2, "{values_built}");
+    assert_eq!(
+        raw_dict_value(&input, b"info"),
+        Err(Error::TooManyValues(at))
+    );
+}
+
+#[test]
+fn tiny_dicts_hit_budget_relative_to_input() {
+    // Each d0:i0ee is 7 bytes but a whole B-tree node in memory.
+    let input = list_of(b"d0:i0ee", 20_000);
+    assert!(matches!(decode(&input), Err(Error::TooManyValues(_))));
+    let budget = input.len() * COST_PER_INPUT_BYTE;
+    let Err(Error::TooManyValues(at)) = decode(&input) else {
+        unreachable!()
+    };
+    // Stopped long before the end: well under budget / 700 dicts were built.
+    assert!((at - 1) / 7 <= budget / 700, "{at}");
+}
+
+#[test]
+fn small_inputs_get_the_minimum_budget() {
+    // One tiny dict costs far more than 64 times its 7 bytes; the floor lets it through.
+    const { assert!(7 * COST_PER_INPUT_BYTE < 700) };
+    assert!(decode(b"d0:i0ee").is_ok());
+    // 50 of them (352 bytes, about 40 KiB estimated) fit the floor, 100 do not.
+    assert!(decode(&list_of(b"d0:i0ee", 50)).is_ok());
+    assert!(matches!(
+        decode(&list_of(b"d0:i0ee", 100)),
+        Err(Error::TooManyValues(_))
+    ));
+    const { assert!(MIN_DECODE_BUDGET < 100 * 700) };
+}
+
+#[test]
+fn many_file_torrent_fits_budget() {
+    // 20000 tiny files with three path components: a realistic worst case shape.
+    let mut t = b"d8:announce8:http://x4:infod5:files".to_vec();
+    t.extend(list_of(b"d6:lengthi1e4:pathl1:a1:b5:c.txtee", 20_000));
+    t.extend_from_slice(b"4:name1:x12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee");
+    let v = decode(&t).unwrap();
+    let files = v
+        .get(b"info")
+        .and_then(|i| i.get(b"files"))
+        .and_then(Value::as_list);
+    assert_eq!(files.map(<[Value]>::len), Some(20_000));
+    assert!(raw_dict_value(&t, b"info").unwrap().is_some());
+    assert_eq!(encode(&v), t);
 }

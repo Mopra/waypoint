@@ -5,6 +5,14 @@
 //! nesting is capped at [`MAX_DEPTH`] so hostile input cannot overflow the
 //! stack. Unsorted dictionary keys are accepted; [`encode`] always writes
 //! sorted keys.
+//!
+//! Memory is bounded too. A tiny input such as `le` or `d0:i0ee` becomes a much
+//! larger tree in memory (a [`Value`] is 32 bytes, a non-empty dictionary node
+//! several hundred), so every decode call charges each value its estimated heap
+//! cost against a budget of [`COST_PER_INPUT_BYTE`] times the input length
+//! (at least [`MIN_DECODE_BUDGET`]), never more than [`MAX_DECODE_COST`].
+//! Going over returns [`Error::TooManyValues`]. The estimate ignores spare `Vec`
+//! capacity, so the real peak can be up to about twice the budget.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -21,6 +29,29 @@ use std::fmt;
 
 /// Deepest allowed nesting of lists and dictionaries.
 pub const MAX_DEPTH: usize = 64;
+
+/// Estimated heap bytes one decode call may build per input byte. Real torrents,
+/// even with many tiny files, stay well under this (about 35 at worst).
+pub const COST_PER_INPUT_BYTE: usize = 64;
+
+/// Smallest decode budget in estimated heap bytes, so short inputs are never starved.
+pub const MIN_DECODE_BUDGET: usize = 64 * 1024;
+
+/// Largest decode budget in estimated heap bytes, whatever the input length.
+pub const MAX_DECODE_COST: usize = 256 * 1024 * 1024;
+
+/// Estimated heap bytes charged per value: its slot in a list or dictionary.
+const VALUE_COST: usize = 32;
+/// Charged when a dictionary gets its first key (a B-tree leaf node).
+const DICT_NODE_COST: usize = 640;
+/// Charged per dictionary entry: the key's `Vec` header plus a share of node space.
+const DICT_ENTRY_COST: usize = 24 + 64;
+
+/// The decode budget for an input of `len` bytes.
+fn decode_budget(len: usize) -> usize {
+    len.saturating_mul(COST_PER_INPUT_BYTE)
+        .clamp(MIN_DECODE_BUDGET, MAX_DECODE_COST)
+}
 
 /// A decoded bencode value. Dictionary keys are raw byte strings, kept sorted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +174,9 @@ pub enum Error {
     DepthExceeded(usize),
     /// The same dictionary key appears twice (offset of the second key).
     DuplicateKey(usize),
+    /// Decoding would build more in memory than the call's budget allows
+    /// (see the crate docs). Offset is the value that went over.
+    TooManyValues(usize),
 }
 
 impl Error {
@@ -154,7 +188,8 @@ impl Error {
             | Error::InvalidInt(o)
             | Error::TrailingData(o)
             | Error::DepthExceeded(o)
-            | Error::DuplicateKey(o) => o,
+            | Error::DuplicateKey(o)
+            | Error::TooManyValues(o) => o,
         }
     }
 }
@@ -170,6 +205,9 @@ impl fmt::Display for Error {
                 write!(f, "bencode: nesting deeper than {MAX_DEPTH} at byte {o}")
             }
             Error::DuplicateKey(o) => write!(f, "bencode: duplicate dictionary key at byte {o}"),
+            Error::TooManyValues(o) => {
+                write!(f, "bencode: too many values for the input size at byte {o}")
+            }
         }
     }
 }
@@ -188,7 +226,7 @@ pub fn decode(input: &[u8]) -> Result<Value, Error> {
 /// Decodes one value from the start of `input` and returns it with the number of bytes used.
 /// Whatever follows is left alone (BEP 9 metadata messages carry a binary tail).
 pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize), Error> {
-    let mut p = Parser { input, pos: 0 };
+    let mut p = Parser::new(input);
     let value = p.value(0)?;
     Ok((value, p.pos))
 }
@@ -199,7 +237,7 @@ pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize), Error> {
 /// `Ok(None)` if the key is absent or the top level value is not a dictionary.
 /// Used to hash the `info` dictionary over its original bytes, never a re-encoding.
 pub fn raw_dict_value<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, Error> {
-    let mut p = Parser { input, pos: 0 };
+    let mut p = Parser::new(input);
     if p.peek()? != b'd' {
         decode(input)?;
         return Ok(None);
@@ -214,6 +252,7 @@ pub fn raw_dict_value<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]
         }
         let key_at = p.pos;
         let k = p.key()?;
+        p.charge(DICT_ENTRY_COST.saturating_add(k.len()), key_at)?;
         let start = p.pos;
         p.value(1)?;
         let span = input.get(start..p.pos).ok_or(Error::UnexpectedEnd(p.pos))?;
@@ -233,9 +272,28 @@ pub fn raw_dict_value<'a>(input: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]
 struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
+    /// Estimated heap bytes this call may still build.
+    budget: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Parser {
+            input,
+            pos: 0,
+            budget: decode_budget(input.len()),
+        }
+    }
+
+    /// Takes `cost` estimated heap bytes from the budget, before allocating them.
+    fn charge(&mut self, cost: usize, at: usize) -> Result<(), Error> {
+        self.budget = self
+            .budget
+            .checked_sub(cost)
+            .ok_or(Error::TooManyValues(at))?;
+        Ok(())
+    }
+
     fn peek(&self) -> Result<u8, Error> {
         self.input
             .get(self.pos)
@@ -246,9 +304,15 @@ impl<'a> Parser<'a> {
     /// Parses one value. `depth` is the number of containers already open around it.
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
         let at = self.pos;
-        match self.peek()? {
+        let first = self.peek()?;
+        self.charge(VALUE_COST, at)?;
+        match first {
             b'i' => self.int().map(Value::Int),
-            b'0'..=b'9' => self.bytes().map(|b| Value::Bytes(b.to_vec())),
+            b'0'..=b'9' => {
+                let b = self.bytes()?;
+                self.charge(b.len(), at)?;
+                Ok(Value::Bytes(b.to_vec()))
+            }
             b'l' => {
                 if depth >= MAX_DEPTH {
                     return Err(Error::DepthExceeded(at));
@@ -270,6 +334,10 @@ impl<'a> Parser<'a> {
                 while self.peek()? != b'e' {
                     let key_at = self.pos;
                     let k = self.key()?;
+                    let node = if map.is_empty() { DICT_NODE_COST } else { 0 };
+                    let cost = DICT_ENTRY_COST.saturating_add(node).saturating_add(k.len());
+                    self.charge(cost, key_at)?;
+                    let k = k.to_vec();
                     let v = self.value(depth + 1)?;
                     if map.insert(k, v).is_some() {
                         return Err(Error::DuplicateKey(key_at));
@@ -283,9 +351,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a dictionary key, which must be a byte string.
-    fn key(&mut self) -> Result<Vec<u8>, Error> {
+    fn key(&mut self) -> Result<&'a [u8], Error> {
         match self.peek()? {
-            b'0'..=b'9' => self.bytes().map(<[u8]>::to_vec),
+            b'0'..=b'9' => self.bytes(),
             _ => Err(Error::InvalidByte(self.pos)),
         }
     }
