@@ -40,6 +40,7 @@ use crate::app::model::{
 };
 use crate::id::hex_encode;
 use crate::limits::TORRENT_FILE_MAX;
+pub use crate::storage::FilePriority;
 
 /// Capacity of the command channel. Senders wait when it is full.
 pub const COMMAND_QUEUE: usize = 64;
@@ -92,6 +93,14 @@ pub enum EngineCommand {
     Recheck(TorrentId),
     /// Apply validated setting changes, in order, then save them.
     ChangeSettings(Vec<SettingChange>),
+    /// Set the download priority of files by index. Indexes are checked by
+    /// `app`; files not named keep their priority.
+    SetFilePriorities {
+        /// The torrent.
+        id: TorrentId,
+        /// `(file index, priority)` pairs.
+        files: Vec<(usize, FilePriority)>,
+    },
     /// Save state, announce `stopped`, exit.
     Shutdown,
 }
@@ -294,7 +303,7 @@ impl Session {
                 let i = self.find(id).ok_or(EngineError::NotFound(id))?;
                 self.torrents.remove(i);
             }
-            EngineCommand::Recheck(id) => {
+            EngineCommand::Recheck(id) | EngineCommand::SetFilePriorities { id, .. } => {
                 self.find(id).ok_or(EngineError::NotFound(id))?;
             }
             EngineCommand::ChangeSettings(changes) => {
