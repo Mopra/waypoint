@@ -10,13 +10,14 @@ pub mod model;
 pub mod queries;
 
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{self, EngineError, EngineHandle};
 use crate::{magnet, metainfo};
 use commands::{Command, CommandOutcome};
-use model::{LoadedSource, Snapshot, TorrentId, TorrentSource, clean_text};
+use model::{LoadedSource, SettingChange, Snapshot, TorrentId, TorrentSource, clean_text};
 use queries::{Query, QueryReply};
 
 /// IPC and request format version. Bump on any incompatible change to
@@ -144,7 +145,14 @@ impl From<EngineError> for AppError {
 }
 
 /// Answers one request against the engine. The daemon's IPC handler.
-pub async fn handle(engine: &EngineHandle, req: Request) -> Reply {
+/// `protected_dirs` are waypoint's own directories (config and data): a
+/// download root may not contain them or lie inside them.
+pub async fn handle(engine: &EngineHandle, req: Request, protected_dirs: &[PathBuf]) -> Reply {
+    if let RequestBody::Command(Command::SetConfig { key, value }) = &req.body
+        && let Ok(SettingChange::DownloadRoot(root)) = SettingChange::parse(key, value)
+    {
+        check_download_root(&root, protected_dirs)?;
+    }
     match req.body {
         RequestBody::Command(cmd) => commands::execute(engine, req.origin, cmd)
             .await
@@ -160,12 +168,7 @@ pub async fn load_source(source: &TorrentSource) -> Result<LoadedSource, AppErro
     match source {
         TorrentSource::Magnet(uri) => parse_magnet(uri),
         TorrentSource::File(path) => {
-            if !path.is_absolute() {
-                return Err(AppError::Invalid(format!(
-                    "torrent path must be absolute: {}",
-                    clean_text(&path.display().to_string())
-                )));
-            }
+            check_torrent_path(&path.to_string_lossy(), cfg!(windows))?;
             let bytes = engine::read_torrent_file(path).await.map_err(|e| {
                 AppError::Io(format!(
                     "{}: {}",
@@ -175,6 +178,78 @@ pub async fn load_source(source: &TorrentSource) -> Result<LoadedSource, AppErro
             })?;
             parse_torrent(bytes)
         }
+    }
+}
+
+/// A local .torrent path must be a plain absolute path on this machine: a
+/// drive letter path (`C:\...`) on Windows, `/...` elsewhere. Network and
+/// device paths (`\\host\share`, `//host`, `\\?\`, `\\.\`) are refused on
+/// every OS: opening one would connect to another machine (on Windows over
+/// SMB, sending the user's credentials). Pure.
+pub fn check_torrent_path(path: &str, windows: bool) -> Result<(), AppError> {
+    let bad = |why: &str| AppError::Invalid(format!("torrent path {}: {why}", clean_text(path)));
+    let b = path.as_bytes();
+    let slash = |c: u8| c == b'\\' || c == b'/';
+    if matches!(b, [a, c, ..] if slash(*a) && slash(*c)) {
+        return Err(bad("network and device paths are not allowed"));
+    }
+    let ok = if windows {
+        matches!(b, [l, b':', s, ..] if l.is_ascii_alphabetic() && slash(*s))
+    } else {
+        b.first() == Some(&b'/')
+    };
+    if ok {
+        Ok(())
+    } else if windows {
+        Err(bad(
+            "must be absolute, starting with a drive letter such as C:\\",
+        ))
+    } else {
+        Err(bad("must be absolute, starting with /"))
+    }
+}
+
+/// A download root may not contain waypoint's own directories, nor lie
+/// inside one: a torrent could otherwise overwrite config.json or the IPC
+/// token. Compares resolved paths when they exist, cleaned paths otherwise,
+/// ignoring case on Windows.
+pub fn check_download_root(root: &Path, protected: &[PathBuf]) -> Result<(), AppError> {
+    let root_n = normalise(root);
+    for dir in protected {
+        let dir_n = normalise(dir);
+        if root_n.starts_with(&dir_n) || dir_n.starts_with(&root_n) {
+            return Err(AppError::Refused(format!(
+                "download_root {} overlaps waypoint's own directory {}",
+                clean_text(&root.display().to_string()),
+                clean_text(&dir.display().to_string())
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves symlinks when the path exists, else drops `.` and folds `..`.
+/// Lower case on Windows, where paths ignore case.
+fn normalise(p: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    });
+    if cfg!(windows) {
+        let s = resolved.to_string_lossy();
+        // canonicalize gives \\?\C:\..., plain paths give C:\...
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase())
+    } else {
+        resolved
     }
 }
 
@@ -222,5 +297,81 @@ pub fn resolve_id(snapshot: &Snapshot, prefix: &str) -> Result<TorrentId, AppErr
         (Some(_), Some(_)) => Err(AppError::Ambiguous(format!(
             "{p} matches more than one torrent, give more characters"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_and_device_paths_are_refused_everywhere() {
+        for windows in [true, false] {
+            for bad in [
+                r"\\host\share\a.torrent",
+                r"\\host@SSL\x\a.torrent",
+                r"\\host@443\x",
+                r"\\?\UNC\host\share\a.torrent",
+                r"\\?\C:\a.torrent",
+                r"\\.\pipe\x",
+                r"\\.\C:\a.torrent",
+                "//host/share/a.torrent",
+                r"/\host\share",
+                r"\/host",
+                "relative.torrent",
+                "",
+                "C:a.torrent",
+            ] {
+                assert!(
+                    check_torrent_path(bad, windows).is_err(),
+                    "{bad:?} windows={windows}"
+                );
+            }
+        }
+        assert!(check_torrent_path(r"C:\Users\me\a.torrent", true).is_ok());
+        assert!(check_torrent_path("d:/x/a.torrent", true).is_ok());
+        assert!(check_torrent_path("/home/me/a.torrent", true).is_err());
+        assert!(check_torrent_path("/home/me/a.torrent", false).is_ok());
+        assert!(check_torrent_path(r"C:\x\a.torrent", false).is_err());
+        let err = check_torrent_path("rel", cfg!(windows)).unwrap_err();
+        assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn load_source_refuses_unc_before_any_io() {
+        let unc = TorrentSource::File(PathBuf::from(r"\\192.0.2.1\share\a.torrent"));
+        assert!(matches!(
+            load_source(&unc).await,
+            Err(AppError::Invalid(ref m)) if m.contains("network")
+        ));
+    }
+
+    #[test]
+    fn download_root_may_not_overlap_own_dirs() {
+        let base = std::env::temp_dir().join(format!("wp-root-check-{}", std::process::id()));
+        let data = base.join("data");
+        let config = base.join("config");
+        let protected = [config.clone(), data.clone()];
+        for bad in [
+            data.clone(),
+            data.join("downloads"),
+            base.clone(),
+            config.join("x"),
+            data.join("x").join(".."),
+        ] {
+            assert!(
+                matches!(
+                    check_download_root(&bad, &protected),
+                    Err(AppError::Refused(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(check_download_root(&base.join("downloads"), &protected).is_ok());
+        assert!(check_download_root(&base.join("data2"), &protected).is_ok());
+        if cfg!(windows) {
+            let upper = PathBuf::from(data.to_string_lossy().to_uppercase());
+            assert!(check_download_root(&upper, &protected).is_err());
+        }
     }
 }
