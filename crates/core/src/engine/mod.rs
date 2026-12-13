@@ -38,9 +38,9 @@ pub mod torrent;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ use crate::app::model::{
 };
 use crate::dht::node::{DhtConfig, DhtHandle};
 use crate::id::{InfoHash, PeerId, hex_encode};
-use crate::limits::TORRENT_FILE_MAX;
+use crate::limits::{self, TORRENT_FILE_MAX};
 use crate::magnet;
 use crate::metainfo;
 use crate::net::dial::NetConfig;
@@ -311,6 +311,7 @@ pub(crate) struct Shared {
     pub(crate) listen_port: u16,
     pub(crate) limits: Arc<RateLimits>,
     pub(crate) peers_total: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
     pub(crate) piece_mem: AtomicUsize,
     pub(crate) utp: Option<UtpSocket>,
     pub(crate) tracker_key: u32,
@@ -372,6 +373,27 @@ impl Shared {
 
     pub(crate) fn tracker(&self) -> Arc<TrackerClient> {
         Arc::clone(&self.tracker)
+    }
+
+    /// Takes one connection slot (a dial, an inbound handshake or a
+    /// connection) for `ip`, or `None` past [`limits::PEERS_TOTAL`] in total
+    /// or [`PEERS_PER_IP`] for one address (loopback is exempt, for tests).
+    pub(crate) fn try_slot(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlot> {
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = per_ip.get(&ip).copied().unwrap_or(0);
+        if n >= PEERS_PER_IP && !ip.is_loopback() {
+            return None;
+        }
+        // Every increment happens under the per IP lock, so check then add is exact.
+        if self.peers_total.load(Ordering::Relaxed) >= limits::PEERS_TOTAL {
+            return None;
+        }
+        self.peers_total.fetch_add(1, Ordering::Relaxed);
+        per_ip.insert(ip, n + 1);
+        Some(PeerSlot {
+            shared: Arc::clone(self),
+            ip,
+        })
     }
 
     pub(crate) fn record_failure(&self, cause: &'static str) {
@@ -452,6 +474,33 @@ impl Shared {
     }
 }
 
+/// Connections (dials, inbound handshakes, peers) to or from one IP address.
+pub(crate) const PEERS_PER_IP: usize = 3;
+
+/// One counted connection slot. Given back when dropped, so a slot can never
+/// leak: not on a failed dial, a closed peer, a removed torrent or shutdown.
+pub(crate) struct PeerSlot {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        self.shared.peers_total.fetch_sub(1, Ordering::Relaxed);
+        let mut per_ip = self
+            .shared
+            .per_ip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = per_ip.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
 fn kib(n: u32) -> u64 {
     u64::from(n) * 1024
 }
@@ -520,6 +569,7 @@ impl Session {
                 kib(s.up_limit_kib),
             )),
             peers_total: AtomicUsize::new(0),
+            per_ip: Mutex::new(HashMap::new()),
             piece_mem: AtomicUsize::new(0),
             utp: utp.clone(),
             tracker_key: u32::from_le_bytes(key),
@@ -1011,6 +1061,38 @@ mod tests {
             bind_address: Some("127.0.0.1".parse().unwrap()),
             ..Settings::default()
         }
+    }
+
+    #[tokio::test]
+    async fn peer_slots_are_capped_and_given_back() {
+        let dir = std::env::temp_dir().join(format!("wp-engine-slots-{}", std::process::id()));
+        let session = Session::new(
+            EngineConfig {
+                settings: test_settings(&dir),
+                data_dir: dir.clone(),
+                config_file: None,
+            },
+            EngineOptions::default(),
+        )
+        .await
+        .unwrap();
+        let shared = Arc::clone(&session.shared);
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let held: Vec<PeerSlot> = (0..PEERS_PER_IP)
+            .map(|_| shared.try_slot(ip).unwrap())
+            .collect();
+        assert!(shared.try_slot(ip).is_none(), "per IP cap");
+        drop(held);
+        assert_eq!(shared.peers_total.load(Ordering::Relaxed), 0);
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let many: Vec<PeerSlot> = (0..limits::PEERS_TOTAL)
+            .map(|_| shared.try_slot(lo).unwrap())
+            .collect();
+        assert!(shared.try_slot(lo).is_none(), "session cap");
+        drop(many);
+        assert_eq!(shared.peers_total.load(Ordering::Relaxed), 0);
+        assert!(shared.per_ip.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

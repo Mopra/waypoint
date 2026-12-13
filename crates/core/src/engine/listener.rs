@@ -111,6 +111,10 @@ fn handle(
     let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
         return;
     };
+    // Counted from the first byte: limits the total and the number per IP.
+    let Some(slot) = shared.try_slot(addr.ip()) else {
+        return;
+    };
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
         let _permit = permit;
@@ -125,7 +129,7 @@ fn handle(
         match conn::inbound(stream, addr, transport, known, ours, shared.policy()).await {
             Ok(est) => {
                 if let Some(tx) = shared.torrent_sender(&est.info_hash) {
-                    let _ = tx.try_send(TorrentCmd::Inbound(Box::new(est)));
+                    let _ = tx.try_send(TorrentCmd::Inbound(Box::new(est), slot));
                 }
             }
             Err(e) => shared.record_failure(e.cause()),

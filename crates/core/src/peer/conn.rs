@@ -34,6 +34,8 @@ use crate::net::rate::{RateMeter, TokenBucket};
 use crate::pieces::{Bitfield, PeerKey};
 use crate::storage::disk::Storage;
 
+/// An inbound stream must send its first 20 bytes within this time.
+const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes read from the socket at once.
 const READ_CHUNK: usize = 64 * 1024;
 /// Frames queued for the writer task.
@@ -460,9 +462,15 @@ async fn inbound_inner(
     policy: EncryptionPolicy,
 ) -> Result<Established, HandshakeError> {
     let mut buf = Vec::new();
-    while buf.len() < 20 {
-        read_some(&mut stream, &mut buf).await?;
-    }
+    // A stream that says nothing gives its handshake slot back early.
+    tokio::time::timeout(FIRST_BYTES_TIMEOUT, async {
+        while buf.len() < 20 {
+            read_some(&mut stream, &mut buf).await?;
+        }
+        Ok::<(), HandshakeError>(())
+    })
+    .await
+    .map_err(|_| HandshakeError::Timeout)??;
     let (mut encrypt, mut decrypt, start, expect) = if mse::is_plaintext_handshake(&buf) {
         if policy == EncryptionPolicy::Require {
             return Err(HandshakeError::PlaintextRefused);

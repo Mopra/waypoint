@@ -18,7 +18,7 @@ use std::time::Duration;
 use sha1::{Digest, Sha1};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Shared, resume};
+use super::{PeerSlot, Shared, resume};
 use crate::app::model::TorrentState;
 use crate::id::{InfoHash, PeerId};
 use crate::limits::{self, BLOCK_SIZE};
@@ -151,7 +151,7 @@ pub(crate) enum TorrentCmd {
     ),
     AddPeers(Vec<SocketAddr>, oneshot::Sender<()>),
     Settings(oneshot::Sender<()>),
-    Inbound(Box<Established>),
+    Inbound(Box<Established>, PeerSlot),
     Remove {
         delete_data: bool,
         reply: oneshot::Sender<()>,
@@ -180,6 +180,7 @@ pub(crate) enum Internal {
     Dialed {
         addr: SocketAddr,
         result: Result<Box<Established>, &'static str>,
+        slot: PeerSlot,
     },
     Tracker {
         url: String,
@@ -191,6 +192,8 @@ pub(crate) enum Internal {
 }
 
 struct PeerConn {
+    /// Counted in the session totals until this connection is dropped.
+    _slot: PeerSlot,
     addr: SocketAddr,
     /// Where others can connect to this peer, for PEX.
     listen_addr: Option<SocketAddr>,
@@ -877,7 +880,7 @@ impl Torrent {
                 self.publish();
                 let _ = reply.send(());
             }
-            TorrentCmd::Inbound(est) => self.accept(*est),
+            TorrentCmd::Inbound(est, slot) => self.accept(*est, slot),
             TorrentCmd::Remove { delete_data, reply } => {
                 self.close_all();
                 self.announce_stopped();
@@ -1018,12 +1021,11 @@ impl Torrent {
             if slots == 0 || self.connecting >= HALF_OPEN_MAX {
                 break;
             }
-            if self.shared.peers_total.load(Ordering::Relaxed) >= limits::PEERS_TOTAL {
-                break;
-            }
+            let Some(slot) = self.shared.try_slot(addr.ip()) else {
+                continue;
+            };
             slots -= 1;
             self.connecting += 1;
-            self.shared.peers_total.fetch_add(1, Ordering::Relaxed);
             if let Some(e) = self.book.get_mut(&addr) {
                 e.connecting = true;
             }
@@ -1039,7 +1041,7 @@ impl Torrent {
                     shared.record_failure(e.cause());
                 }
                 let result = result.map_err(|e| e.cause());
-                let _ = tx.send(Internal::Dialed { addr, result });
+                let _ = tx.send(Internal::Dialed { addr, result, slot });
             });
         }
     }
@@ -1051,15 +1053,19 @@ impl Torrent {
         }
     }
 
-    fn on_dialed(&mut self, addr: SocketAddr, result: Result<Box<Established>, &'static str>) {
+    fn on_dialed(
+        &mut self,
+        addr: SocketAddr,
+        result: Result<Box<Established>, &'static str>,
+        slot: PeerSlot,
+    ) {
         self.connecting = self.connecting.saturating_sub(1);
-        self.shared.peers_total.fetch_sub(1, Ordering::Relaxed);
         let now = self.now();
         let entry = self.book.entry(addr).or_default();
         entry.connecting = false;
         match result {
             Ok(est) => {
-                if !self.add_peer(*est) {
+                if !self.add_peer(*est, slot) {
                     let e = self.book.entry(addr).or_default();
                     e.failures += 1;
                     e.next_try_ms = now + backoff(e.failures);
@@ -1073,18 +1079,15 @@ impl Torrent {
         }
     }
 
-    fn accept(&mut self, est: Established) {
+    fn accept(&mut self, est: Established, slot: PeerSlot) {
         if !self.active() || self.peers.len() >= limits::PEERS_PER_TORRENT {
             return;
         }
-        if self.shared.peers_total.load(Ordering::Relaxed) >= limits::PEERS_TOTAL {
-            return;
-        }
-        self.add_peer(est);
+        self.add_peer(est, slot);
     }
 
     /// Starts the connection task for an established peer. False when refused.
-    fn add_peer(&mut self, est: Established) -> bool {
+    fn add_peer(&mut self, est: Established, slot: PeerSlot) -> bool {
         if !self.active()
             || self.banned.contains(&est.addr.ip())
             || est.peer_id == self.shared.peer_id
@@ -1140,6 +1143,7 @@ impl Torrent {
         };
         let addr = est.addr;
         let peer = PeerConn {
+            _slot: slot,
             addr,
             listen_addr: (!est.incoming).then_some(addr),
             tx,
@@ -1168,7 +1172,6 @@ impl Torrent {
             meta_request: None,
             meta_rejected: false,
         };
-        self.shared.peers_total.fetch_add(1, Ordering::Relaxed);
         if !est.incoming {
             let e = self.book.entry(addr).or_default();
             e.connected = true;
@@ -1189,10 +1192,7 @@ impl Torrent {
         let Some(p) = self.peers.remove(&key) else {
             return;
         };
-        self.shared.peers_total.fetch_sub(1, Ordering::Relaxed);
-        let (down, up) = p.stats.totals();
-        let _ = down;
-        self.uploaded_closed += up;
+        self.uploaded_closed += p.stats.totals().1;
         if let Some(r) = self.ready.as_mut() {
             r.picker.peer_gone(key);
         }
@@ -1967,7 +1967,7 @@ impl Torrent {
                 write,
                 data,
             } => self.on_hashed(index, ok, write, data),
-            Internal::Dialed { addr, result } => self.on_dialed(addr, result),
+            Internal::Dialed { addr, result, slot } => self.on_dialed(addr, result, slot),
             Internal::Tracker { url, result } => self.on_tracker(url, result),
             Internal::AnnounceDone => {
                 self.announcing = false;

@@ -23,6 +23,10 @@ use super::{Connection, DATAGRAM_MAX, Packet, PacketType, State, reset_for};
 
 /// Inbound connections waiting for `accept` before new SYNs are refused.
 const ACCEPT_BACKLOG: usize = 128;
+/// Inbound connections from one IP address waiting for `accept`. A SYN
+/// is enough to take a slot and its source can be spoofed, so one source
+/// may not fill the backlog.
+const BACKLOG_PER_SOURCE: usize = 4;
 /// Datagrams handled per wakeup before sending what they produced.
 const RECV_BATCH: usize = 256;
 /// How long a dropped stream whose FIN was acknowledged keeps answering the peer.
@@ -381,7 +385,15 @@ fn handle_datagram(
                 e.conn.on_packet(&p, now);
                 return;
             }
-            if inner.closed || inner.backlog.len() >= ACCEPT_BACKLOG {
+            let from_same = inner
+                .backlog
+                .iter()
+                .filter(|k| k.0.ip() == from.ip())
+                .count();
+            if inner.closed
+                || inner.backlog.len() >= ACCEPT_BACKLOG
+                || from_same >= BACKLOG_PER_SOURCE
+            {
                 out.push((from, reset_for(&p, now)));
                 return;
             }
