@@ -117,7 +117,7 @@ Two independent reviews, one on security and one on engine correctness, were run
 ### 2.4 Known gaps
 
 - IPv6 DHT is tested on `::1` only. It is unproven on the public internet, because the dev machine has no global IPv6.
-- `bind_device` (Linux interface binding) is not built. `bind_address` is.
+- `bind_device` (Linux interface binding) is built and tested on the Linux CI runner. It applies to every socket, DHT included.
 - Proxy, bind address, transport and listen port changes apply after a daemon restart. `wp config set` says so.
 - The packet capture review of strict mode and the 24 hour soak run were not done.
 - Interop with qBittorrent and Transmission was not tested directly, only through the public swarm.
@@ -703,7 +703,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 17: Hardening pass
 
-- **Status.** Partial. Done: 14 fuzz targets (5 minutes each locally, one hour each weekly in CI), the cap review, `bind_address`, SOCKS5 with UDP off, `cargo deny` and `cargo audit`, two independent reviews with every finding fixed (2.3). Missing: `bind_device` on Linux, the IPC frame fuzz target, the strict mode packet capture and the 24 hour soak run.
+- **Status.** Partial. Done: 14 fuzz targets (5 minutes each locally, one hour each weekly in CI), the cap review, `bind_address`, `bind_device` (Linux), SOCKS5 with UDP off, `cargo deny` and `cargo audit`, two independent reviews with every finding fixed (2.3). Missing: `bind_device` on Linux, the IPC frame fuzz target, the strict mode packet capture and the 24 hour soak run.
 - **Scope.** `cargo fuzz` targets for bencode, metainfo, peer codec, MSE handshake, extension messages, KRPC (IPv4 and IPv6), uTP packets, tracker responses and IPC frames, each run for at least one hour, with every finding fixed and turned into a regression test. Review every cap in `limits.rs` against its use. Review strict mode end to end with a packet capture: no plaintext BitTorrent bytes leave the machine. `bind_address` (and `bind_device` on Linux) through `net/dial.rs`, for TCP and UDP sockets alike, with the no fallback rule. The SOCKS5 proxy in `net/socks5.rs`, required for 1.0: connect with and without username and password, remote hostname resolution, and every UDP feature (UDP trackers, DHT, uTP) switched off while it is set. `deny.toml` and `cargo audit` set up locally. A 24 hour soak run with several torrents: no growth in memory, no stuck tasks. Draft the threat model for SECURITY.md from section 4.
 - **BEPs.** None.
 - **Tests.** Regression tests from fuzz findings. Bind to an address that does not exist: nothing connects and the status says why. Strict mode: tracker and DHT tasks are never started (asserted in an engine test). SOCKS5: an in test SOCKS5 server, a transfer through it, authentication success and failure, hostnames sent to the proxy and never resolved locally, and proof that no UDP socket is opened.
@@ -749,4 +749,3 @@ Open questions, none of them blocking:
 3. **Shape of the seeding policy (after 1.0).** A global `seed_ratio` exists, unset by default. Should a seeding time limit join it, whichever comes first? Global only, or with per torrent overrides? When a condition is met, stop the torrent (today's behaviour) or remove it, keeping the data?
 4. **File selection at add time.** Files are selected with `wp add --paused`, `wp select`, `wp resume`. Should `wp add` and `add_torrent` also take a file list directly, for example `--only 0,3`? It saves a step for .torrent files but cannot work for magnet links before metadata arrives.
 5. **Settings that need a restart.** Proxy, bind address, transport and listen port apply only after a daemon restart, and `wp config set` says so. Is that acceptable for 1.0, or should the daemon rebind live?
-6. **`bind_device` on Linux.** Section 4.4 offers it, but it is not built. Build it before 1.0, or drop it from 4.4 and point at a firewall rule as the real kill switch?
