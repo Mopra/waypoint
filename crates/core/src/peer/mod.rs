@@ -414,6 +414,8 @@ impl Decoder {
 
     /// Next whole message, `Ok(None)` when more bytes are needed.
     /// See the module docs for which errors leave the decoder usable.
+    // Not an Iterator: it returns a Result and `Ok(None)` only means "wait".
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Message>, PeerError> {
         let avail = self.buf.get(self.pos..).unwrap_or_default();
         let Some(len) = be32(avail) else {
@@ -703,10 +705,10 @@ mod tests {
             let len = rng.below(300) as usize;
             let mut bytes = rng.bytes(len);
             // Bias the length prefixes towards small values so bodies get parsed.
-            if rng.below(2) == 0 {
-                if let Some(b) = bytes.get_mut(..3) {
-                    b.fill(0);
-                }
+            if rng.below(2) == 0
+                && let Some(b) = bytes.get_mut(..3)
+            {
+                b.fill(0);
             }
             let _ = Handshake::decode(&bytes);
             let mut d = Decoder::new(256);
