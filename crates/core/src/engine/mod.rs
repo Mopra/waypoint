@@ -49,9 +49,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::app::model::{
-    Encryption, FileInfo, LoadedSource, PeerFlags, PeerInfo, Privacy, SessionStats, SettingChange,
-    Settings, Snapshot, SwarmText, TorrentDetail, TorrentId, TorrentState, TorrentSummary,
-    TorrentView, TrackerInfo, Transport, join_path,
+    Encryption, FileInfo, LoadedSource, PeerFlags, PeerInfo, PeerTransport, Privacy, SessionStats,
+    SettingChange, Settings, Snapshot, SwarmText, TorrentDetail, TorrentId, TorrentState,
+    TorrentSummary, TorrentView, TrackerInfo, Transport, join_path,
 };
 use crate::dht::node::{DhtConfig, DhtHandle};
 use crate::id::{InfoHash, PeerId, hex_encode};
@@ -848,6 +848,13 @@ fn build_snapshot(generation: u64, shared: &Shared, statuses: &[Arc<TorrentStatu
             .dht()
             .map(|d| u32::try_from(d.node_count()).unwrap_or(u32::MAX)),
         listen_port: shared.listen_port,
+        handshake_failures: shared
+            .failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), *v))
+            .collect(),
         ..SessionStats::default()
     };
     let torrents = statuses
@@ -936,6 +943,11 @@ fn torrent_view(t: &TorrentStatus) -> TorrentView {
                     peer_choking: p.peer_choking,
                     peer_interested: p.peer_interested,
                     incoming: p.incoming,
+                },
+                transport: if p.utp {
+                    PeerTransport::Utp
+                } else {
+                    PeerTransport::Tcp
                 },
             })
             .collect(),

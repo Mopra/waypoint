@@ -336,6 +336,30 @@ pub struct PeerInfo {
     pub up_rate: u64,
     /// Choke and interest flags.
     pub flags: PeerFlags,
+    /// Transport of the connection.
+    #[serde(default)]
+    pub transport: PeerTransport,
+}
+
+/// The transport a peer connection runs over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerTransport {
+    /// TCP.
+    #[default]
+    Tcp,
+    /// uTP (BEP 29).
+    Utp,
+}
+
+impl PeerTransport {
+    /// Lower case name for text output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Utp => "utp",
+        }
+    }
 }
 
 /// One file of a torrent.
@@ -398,6 +422,10 @@ pub struct SessionStats {
     pub dht_nodes: Option<u32>,
     /// TCP port we listen on, 0 when not listening.
     pub listen_port: u16,
+    /// Failed peer handshakes since the daemon started, by cause (for
+    /// example `plaintext refused`, `connect timeout`), inbound and outbound.
+    #[serde(default)]
+    pub handshake_failures: std::collections::BTreeMap<String, u64>,
 }
 
 /// One file in an inspect report.

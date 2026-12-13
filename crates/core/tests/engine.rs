@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use waypoint_core::app::model::{
-    Encryption, LoadedSource, Settings, Snapshot, TorrentId, TorrentState, TorrentView,
+    Encryption, LoadedSource, PeerTransport, Settings, Snapshot, TorrentId, TorrentState,
+    TorrentView,
 };
 use waypoint_core::engine::{
     Engine, EngineCommand, EngineConfig, EngineHandle, EngineOptions, FilePriority, OutTransport,
@@ -204,6 +205,12 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     if enc == Encryption::Require {
         assert!(peers.iter().all(|p| p.encrypted));
     }
+    let want = if transport == OutTransport::Utp {
+        PeerTransport::Utp
+    } else {
+        PeerTransport::Tcp
+    };
+    assert!(peers.iter().all(|p| p.transport == want), "{peers:?}");
     shutdown(a).await;
     shutdown(b).await;
 }

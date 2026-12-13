@@ -147,7 +147,9 @@ fn peers(list: &[PeerInfo]) -> String {
         return "no peers".into();
     }
     table(
-        &["ADDRESS", "CLIENT", "ENC", "DONE", "DOWN", "UP", "FLAGS"],
+        &[
+            "ADDRESS", "CLIENT", "NET", "ENC", "DONE", "DOWN", "UP", "FLAGS",
+        ],
         list.iter()
             .map(|p| {
                 let f = p.flags;
@@ -167,6 +169,7 @@ fn peers(list: &[PeerInfo]) -> String {
                     p.client_from_peer
                         .as_ref()
                         .map_or_else(|| "?".into(), ToString::to_string),
+                    p.transport.as_str().into(),
                     yes_no(p.encrypted),
                     percent(p.progress),
                     rate(p.down_rate),
@@ -227,6 +230,15 @@ fn trackers(list: &[TrackerInfo]) -> String {
 }
 
 fn stats(s: &SessionStats) -> String {
+    let failures = if s.handshake_failures.is_empty() {
+        "none".to_string()
+    } else {
+        s.handshake_failures
+            .iter()
+            .map(|(cause, n)| format!("{n} {cause}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     key_values(&[
         ("torrents", format!("{} ({} active)", s.torrents, s.active)),
         (
@@ -243,6 +255,7 @@ fn stats(s: &SessionStats) -> String {
             s.dht_nodes.map_or_else(|| "off".into(), |n| n.to_string()),
         ),
         ("listen port", s.listen_port.to_string()),
+        ("failed handshakes", failures),
     ])
 }
 
