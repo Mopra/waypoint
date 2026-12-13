@@ -24,6 +24,7 @@ use crate::id::InfoHash;
 use crate::limits::DISPLAY_TEXT_MAX;
 use crate::magnet::Magnet;
 use crate::metainfo::Metainfo;
+pub use crate::storage::FilePriority;
 
 // Untrusted text
 
@@ -349,6 +350,9 @@ pub struct FileInfo {
     pub have: u64,
     /// Verified fraction, 0.0 to 1.0.
     pub progress: f64,
+    /// Download priority: `skip`, `normal` or `high`.
+    #[serde(default)]
+    pub priority: FilePriority,
 }
 
 /// One tracker of a torrent.
@@ -906,6 +910,20 @@ mod tests {
         let t: SwarmText = serde_json::from_str("\"evil\\u001b]0;x\\u0007name\"").unwrap();
         assert_eq!(t.as_str(), "evil]0;xname");
         assert_eq!(serde_json::to_string(&t).unwrap(), "\"evil]0;xname\"");
+    }
+
+    #[test]
+    fn file_info_priority_defaults_to_normal() {
+        let json = r#"{"index":2,"path_from_torrent":"a/b","size":5,"have":0,"progress":0.0}"#;
+        let f: FileInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(f.priority, FilePriority::Normal);
+        let skip = FileInfo {
+            priority: FilePriority::Skip,
+            ..f
+        };
+        let out = serde_json::to_value(&skip).unwrap();
+        assert_eq!(out["priority"], "skip");
+        assert_eq!(out["index"], 2);
     }
 
     #[test]
