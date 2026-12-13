@@ -43,34 +43,88 @@ Contents:
 These may come after version 1.0. They are listed so nobody builds them early.
 
 - BitTorrent v2 (BEP 52), web seeds (BEP 19), fast extension (BEP 6), DHT security extension (BEP 42), hole punching (BEP 55), tracker scrape (BEP 48).
-- A seeding policy: stop seeding at a ratio, after a seeding time, or by a rule set per torrent. Until it exists, every torrent seeds forever once complete, and nothing in 1.0 stops it except `wp pause` or `wp remove`.
+- A seeding policy: stop seeding after a seeding time, or by a rule set per torrent. A global `seed_ratio` setting exists (unset by default, so torrents seed forever); when set, a torrent that reaches it stops. Nothing else stops seeding except `wp pause` or `wp remove`.
 - Automatic port mapping (UPnP, NAT-PMP).
 - Local service discovery (BEP 14) is out on purpose: it is plaintext multicast on the LAN.
 
 ## 2. Current state
 
-Checked on the working tree on 2026-12-13. The scaffold is committed and pushed to `Mopra/waypoint` on branch `main`. The build is now in progress, with several workers implementing milestones in parallel in the same repo, so this section is a snapshot and dates quickly. The milestone sections below stay the source of truth for scope.
+Checked against the code and git history on 2026-12-13, at commit `bda638a` on `main` (67 commits, pushed to `Mopra/waypoint`). Milestones 0 to 17 are implemented. Milestone 18 remains: tag `v0.1.0` to trigger the release workflow. No tag exists yet. The milestone sections below stay the source of truth for scope. Each now carries a Status line.
 
-Wave 1 modules are landing:
+### 2.1 What is built, per crate and module
 
-| Area | Where | State |
+| Crate or area | Module | State |
 | --- | --- | --- |
-| Bencode | `crates/bencode` | Strict decoder, encoder and raw dict value lookup, with tests. Still zero dependencies. |
-| Test kit | `crates/core/src/testkit.rs`, `crates/core/tests/fixtures/` | Seeded xorshift generator, torrent builder, fixture loader. Three real fixtures: Debian 13.8.0 netinst, Ubuntu 26.04.1 live server (both single file), and a LibriVox audiobook from archive.org (multi file, 106 files). Expected info hashes were computed independently and are recorded in the fixtures README. |
-| Metainfo and magnet | `metainfo.rs`, `magnet.rs` | Parsers with fixture tests. |
-| Tracker stack | `tracker/`, `net/dial.rs`, `net/http.rs` | HTTP, HTTPS and UDP announce. The on demand real network test passes. |
-| Peer codec and extensions | `peer/mod.rs`, `peer/ext.rs` | Handshake, message codec, BEP 10 handshake, BEP 9 metadata and BEP 11 PEX codecs. |
-| MSE | `peer/mse.rs` | Handshake with hand written RC4 and 768-bit DH. |
-| Storage | `storage/` | Path sanitising, piece to file layout, resume data, positional disk IO and verify. |
-
-In progress: the piece picker (bitfield, picker, choker and rate limiter have a first commit), DHT, the `app` layer and the CLI with daemon and IPC. `utp/` and `net/socks5.rs` exist as stubs.
+| `bencode` | `src/lib.rs` | Strict decoder, encoder, `decode_prefix`, raw dict value lookup, depth limit 64, and a per call cost budget that bounds decode memory. Zero dependencies. Tests in `crates/bencode/tests/bencode.rs`. |
+| `waypoint-core` | `id.rs`, `limits.rs` | `InfoHash`, `PeerId`, hex helpers. Every size cap and timeout in one place. |
+| | `testkit.rs`, `tests/fixtures/` | Seeded xorshift generator, torrent builder, fixture loader. Three real fixtures: Debian 13.8.0 netinst, Ubuntu 26.04.1 live server (both single file), and a LibriVox audiobook from archive.org (multi file, 106 files). |
+| | `metainfo.rs`, `magnet.rs` | .torrent parsing with the info hash over the raw span, v2 only torrents refused. Magnet links in hex and base32 with `dn`, `tr` and `x.pe`. |
+| | `tracker/` | HTTP, HTTPS and UDP announce (BEP 3, 7, 12, 15, 23), tiers with HTTPS first, UDP sockets opened lazily and refused under a proxy. |
+| | `peer/mod.rs`, `peer/ext.rs` | Handshake and message codec. BEP 10 handshake, `ut_metadata` and `ut_pex`. |
+| | `peer/mse.rs` | MSE/PE for both roles, hand written RC4 and 768-bit DH. `require` is the default. |
+| | `peer/choke.rs`, `peer/conn.rs` | Choker with optimistic unchoke. One task per peer over any stream (TCP, uTP, MSE wrapped). |
+| | `pieces.rs` | Bitfield, block bookkeeping, wanted pieces from file priorities, priority then rarest first picker, endgame. |
+| | `storage/` | Path sanitising, piece to file spans, resume encoding, positional disk IO, verify. Per file selection with a per torrent parts file (`.waypoint.<infohash>.parts` in the torrent folder). Owned files only. |
+| | `dht/` | BEP 5 KRPC, routing table, tokens, iterative lookups, and BEP 32 IPv6 with a second table and `want`. One UDP node per family, saved to `dht.dat`. |
+| | `utp/` | BEP 29 codec, state machine, selective ack, LEDBAT. Socket driver on its own thread, waits out full UDP send buffers. |
+| | `net/` | `dial.rs` (the single outbound path, bind address, proxy), `http.rs` (HTTP/1.1 with rustls), `socks5.rs` (RFC 1928 and 1929), `rate.rs` (token bucket). |
+| | `engine/` | Session task and snapshot (`mod.rs`), per torrent orchestration with seeding, metadata fetch, PEX and DHT (`torrent.rs`), outbound transport choice and handshakes (`connect.rs`), inbound TCP (`listener.rs`), atomic resume and state files (`resume.rs`). |
+| | `app/` | `Command` and `Query` types, validation, delete gate, download root confinement, settings with the proxy password redacted. |
+| `waypoint` (`wp`) | `main.rs`, `render.rs` | Every subcommand from section 7, text and JSON output, a note when a setting needs a daemon restart. |
+| | `ipc.rs`, `daemon.rs`, `config.rs` | Length prefixed JSON frames with token and version, Unix socket or named pipe, one daemon per data dir (lock file), auto start. |
+| | `mcp.rs` | rmcp stdio server, 15 tools (8 read only), `--read-only`, tool annotations. |
+| Tests | `crates/core/tests/` | Integration tests for DHT, engine (two and three engine loopback swarms), layering, metainfo, MSE, peer codec, pieces, SOCKS5, storage, testkit, tracker and uTP. On demand network tests for trackers and DHT. `crates/cli/tests/e2e.rs` drives the real binary. |
+| Examples | `crates/core/examples/` | `fetch` (one download, then exit), `swarm_bench` (loopback throughput, TCP or uTP, plaintext or MSE), `startup_bench` (100 torrents with resume data). |
+| Fuzzing | `fuzz/` | 14 `cargo fuzz` targets with seed corpora: bencode, metainfo, magnet, resume, path sanitising, peer handshake, peer decoder, extension messages, MSE initiator and receiver, KRPC, tracker HTTP and UDP, uTP packets. |
+| CI | `.github/workflows/` | `ci.yml`: build, test, clippy, fmt on Windows, Linux and macOS, plus `cargo audit`, `cargo deny` and a weekly scheduled run. `fuzz.yml`: every target for an hour, weekly. `release.yml`: builds and publishes on a `v*` tag. All green. |
 
 Other facts:
 
-- Workspace: edition 2024, resolver 3, license field `MIT OR Apache-2.0`, with `LICENSE-MIT` and `LICENSE-APACHE` in the repo root.
-- The layering test from 3.1 exists in `crates/core/tests/layering.rs`.
-- CI runs on Windows, Linux and macOS. `deny.toml`, a release workflow, Dependabot, SECURITY.md and CONTRIBUTING.md are committed in a first form.
-- `.horadric/` is untracked tool state and is listed in `.gitignore`.
+- Workspace: edition 2024, resolver 3, license `MIT OR Apache-2.0`. Crates are marked unpublished and dependency wildcards are denied.
+- `#![forbid(unsafe_code)]` in all three crates. The layering test from 3.1 checks the pure modules, uTP included.
+- README.md is rewritten for users. SECURITY.md, CONTRIBUTING.md, `deny.toml` and Dependabot are in place.
+
+### 2.2 Measured
+
+Loopback numbers are from `swarm_bench` in release mode on a shared dev machine. Treat them as plus or minus 20 percent.
+
+| Measure | Result | Target (5.2) |
+| --- | --- | --- |
+| TCP, plaintext | 334 to 431 MiB/s | 200 |
+| TCP, MSE | 244 to 283 MiB/s | 100 |
+| uTP, plaintext | 94 to 153 MiB/s | none set |
+| uTP, MSE | 84 to 129 MiB/s | 50 |
+| Start with 100 torrents and valid resume data | Ready in 69 ms, 19 MiB resident when idle | Under 2 s, under 30 MiB |
+| Real swarm: Debian netinst, `encryption = require` | 758 MiB in 44.8 s, about 17 MiB/s average, full verify passed | Completes |
+
+Not measured: the qBittorrent comparison on a real line, full recheck speed, and memory with one 4 GiB torrent and 50 peers.
+
+### 2.3 Hardening done
+
+Two independent reviews, one on security and one on engine correctness, were run near the end. Every finding is fixed. The notable ones:
+
+- Storage owns its files: it never truncates or overwrites a file it did not create.
+- UNC, network and device paths are refused, checked on the raw argument.
+- The download root cannot overlap the config or data directories, and its aliases are resolved first.
+- Piece memory is reserved when a piece opens, so the memory cap holds under load.
+- Peer connections are capped per IP and counted with drop guards, which fixed a connection slot leak.
+- The peer address book evicts old entries, and inbound PEX is rate limited.
+- Bencode decoding has a per call cost budget.
+- Metadata fetch no longer stalls, and only the peer that sent bad metadata is blamed.
+- Control frames go ahead of rate limited uploads, and unrequested blocks are refused.
+- The daemon takes a lock per data dir, and writes its IPC token before it binds.
+
+### 2.4 Known gaps
+
+- IPv6 DHT is tested on `::1` only. It is unproven on the public internet, because the dev machine has no global IPv6.
+- `bind_device` (Linux interface binding) is not built. `bind_address` is.
+- Proxy, bind address, transport and listen port changes apply after a daemon restart. `wp config set` says so.
+- The packet capture review of strict mode and the 24 hour soak run were not done.
+- Interop with qBittorrent and Transmission was not tested directly, only through the public swarm.
+- Web seeds (BEP 19) are not supported, as planned.
+- The IPC frame decoder is not fuzzed. It lives in the binary crate, outside the fuzz harness.
+- Fuzz runs were 5 minutes per target locally. The hour long runs happen weekly in CI.
+- No tagged release yet.
 
 ## 3. Architecture
 
@@ -130,6 +184,7 @@ crates/core/src/
   engine/
     mod.rs                       edge: session task, owns all torrent state
     torrent.rs                   edge: per torrent orchestration
+    connect.rs                   edge: outbound transport choice and handshakes
     listener.rs                  edge: inbound TCP
     resume.rs                    edge: load and save state files
   app/
@@ -197,14 +252,14 @@ No new crates are added for layers. The rings are modules, checked by one test.
 | Config | `config.json` in the config directory | JSON, written by `wp config set` (needs `serde_json`, see 4.6) |
 | Torrent copy | `torrents/<infohash>.torrent` in the data directory | Original bytes |
 | Resume data | `torrents/<infohash>.resume` | bencode, our own crate. Holds the verified bitfield, file sizes and times, and file priorities. |
-| Boundary bytes of skipped files | `.waypoint.parts` in the torrent's own download folder | Magic `WPPARTS1`, then records of piece index, length and the whole piece. Created only when a boundary piece touches a skipped file. |
+| Boundary bytes of skipped files | `.waypoint.<infohash>.parts` in the torrent's own download folder | Magic `WPPARTS1` and the info hash, then records of piece index, length and the whole piece. Created only when a boundary piece touches a skipped file. |
 | DHT routing tables | `dht.dat` | bencode, IPv4 and IPv6 nodes |
 | IPC token | `ipc.token` | 32 random bytes, hex |
 | Log | `waypoint.log` | Plain text, size capped |
 
 Directories come from environment variables, with no extra crate: `%LOCALAPPDATA%\waypoint` on Windows, `$XDG_DATA_HOME/waypoint` or `~/.local/share/waypoint` on Linux, `~/Library/Application Support/waypoint` on macOS.
 
-The `.parts` file sits in the torrent's download folder as a hidden file, so it travels with the data and is removed by `wp remove --delete-data`. A torrent may not contain a file of that name.
+The `.parts` file is named per torrent and sits in the torrent's download folder as a hidden file, so it travels with the data and is removed by `wp remove --delete-data`. A torrent may not contain a file of that name.
 
 ## 4. Security and encryption
 
@@ -495,10 +550,11 @@ The short outline in README.md has seven steps: bencode, metainfo and magnets, t
 7. **SOCKS5 is required for 1.0 (owner decision).** It was optional in the hardening milestone. It stays there, now as a required item, next to `bind_address`.
 8. **Seeding has no stop ratio.** Milestone 8 seeds forever after completion (owner decision). A seeding policy is a post 1.0 item (section 1).
 
-Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` clean, and one commit. Several milestones are now built in parallel by different workers (section 2). The order above is the order of dependencies, not a strict queue.
+Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` clean, and one commit. Several milestones were built in parallel by different workers. The order above is the order of dependencies, not a strict queue.
 
 ### Milestone 0: Foundations
 
+- **Status.** Done.
 - **Scope.** `#![forbid(unsafe_code)]` in all three crates. Workspace lints (clippy, deny warnings). `crates/core/src/limits.rs`. The layering test from 3.1. A test helper module: seeded xorshift generator, and a builder that makes a small torrent (single file and multi file) from bytes in memory. A `tests/fixtures/` directory with three real .torrent files of freely licensed content (a Debian netinst ISO, an Ubuntu ISO, one multi file torrent). Open question 1 (new modules) is answered: accepted.
 - **Going public (moved here from the release milestone, owner decision).** The repo is public from the start, so CI runs on three operating systems from the first commit. Details are in section 9.1.
 
@@ -510,7 +566,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 | Check the tree for secrets and personal paths, commit `Cargo.lock`, first commit | Done |
 | Rename `master` to `main` | Done |
 | Create the public repo `Mopra/waypoint` and push `main` | Done |
-| CI with GitHub Actions on Windows, Linux and macOS | Done (build, test, clippy, fmt, audit). `cargo deny` and the weekly audit run remain |
+| CI with GitHub Actions on Windows, Linux and macOS | Done (build, test, clippy, fmt, audit, `cargo deny`, weekly scheduled run) |
 | Test kit and three real fixtures | Done |
 
 - **BEPs.** None.
@@ -519,6 +575,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 1: Bencode
 
+- **Status.** Done. A per call cost budget was added later to bound decode memory.
 - **Scope.** `decode` and `encode` in `crates/bencode` (the existing signatures stay). Add `decode_prefix(input) -> (Value, bytes_used)` for messages with a binary tail (needed by BEP 9). Add a raw span lookup, for example `raw_dict_value(input, key) -> Option<&[u8]>`, so the info hash is computed over the original bytes and never over a re-encoding. Strict integers (no leading zeros, no `-0`, `i64` overflow is an error). Duplicate keys are an error. Unsorted keys are accepted on decode, and `encode` always writes sorted keys. Depth limit 64, with a new error variant.
 - **BEPs.** 3 (bencoding section).
 - **Tests.** Every example in BEP 3. Each error variant with its byte offset. Round trip on all fixtures (decode, encode, compare bytes). Randomised: random bytes never panic, `decode(encode(v)) == v` for random values. Deep nesting returns an error and does not overflow the stack.
@@ -526,6 +583,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 2: Metainfo
 
+- **Status.** Done.
 - **Scope.** `metainfo.rs`: parse a .torrent into a `Metainfo` type. Fields: `announce`, `announce-list` (tiers), `info.name`, `piece length`, `pieces` (split into 20 byte hashes), `length` or `files`, `private`. Info hash is SHA-1 over the raw `info` span. Validation: piece count matches total length, piece length is non zero, paths are non empty. Detect v2 only torrents and return a clear "not supported" error. Add `sha1` to `waypoint-core`.
 - **BEPs.** 3, 12 (parse), 27 (flag).
 - **Tests.** Each fixture's info hash equals the hash published by the distributor or shown by a reference client. Single file and multi file layouts. Missing fields, wrong types, `pieces` length not a multiple of 20, totals that do not match. Randomised: random bytes never panic.
@@ -533,6 +591,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 3: HTTP tracker
 
+- **Status.** Done, HTTPS included. The on demand network test passes.
 - **Scope.** Pure, in `tracker/mod.rs`: build the announce URL (percent encoded `info_hash` and `peer_id`, `port`, `uploaded`, `downloaded`, `left`, `event`, `compact=1`, `numwant`, `key`), parse the response (`interval`, `min interval`, compact `peers`, `peers6`, the older dictionary peer list, `failure reason`, `warning message`), tier ordering with HTTPS first. Peer id as `-WP0001-` plus 12 random bytes. Edge: `net/dial.rs` (one function for outbound TCP, with timeouts), `net/http.rs` (HTTP/1.1 GET, `Connection: close`, `Accept-Encoding: identity`, `Content-Length` and chunked bodies, at most 3 redirects, never from HTTPS to HTTP, body cap), `tracker/client.rs`. Add tokio, `getrandom` and the rustls stack to `waypoint-core`.
 - **BEPs.** 3, 7, 12, 20, 23.
 - **Tests.** URL building against hand checked strings, including bytes that need escaping. Response parsing against captured real responses and the BEP 23 layout. Failure responses. An in test HTTP server on loopback for the client: normal, chunked, redirect, oversized body, slow server (timeout). One network test, marked `#[ignore]` and run on demand, announces to a real tracker for a fixture torrent.
@@ -540,6 +599,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 4: Storage and verification
 
+- **Status.** Done. Storage later gained owned files and the refusal of UNC, network and device paths.
 - **Scope.** Pure, in `storage/mod.rs`: map a piece index and offset to file spans, `sanitise_path` with every rule from 4.5, resume data encode and decode (bencode). Pure, in `pieces.rs`: `Bitfield`, piece and block sizes including the short last piece. Edge, in `storage/disk.rs`: create directories and files under the download root, `set_len`, positional read and write, the "still inside the root" check, a verify function that hashes every piece with bounded `spawn_blocking` jobs and returns a bitfield.
 - **BEPs.** 3.
 - **Tests.** Span mapping across file boundaries, zero length files, single file and multi file. A table of hostile paths (`../x`, `C:\x`, `/etc/passwd`, `CON`, `a:b`, `x.` and more), each rejected or made safe, on every OS. Write then read back through temp directories. Verify: a torrent built by the test helper is complete when the data is intact, and marks exactly the damaged pieces when one byte is flipped. A symlink that points out of the root is refused (Unix test).
@@ -547,6 +607,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 5: Peer wire and first download
 
+- **Status.** Done. `fetch` downloaded the Debian netinst from the public swarm and it passed a full verify.
 - **Scope.** Pure, in `peer/mod.rs`: the 68 byte handshake, and a codec for `keep-alive`, `choke`, `unchoke`, `interested`, `not interested`, `have`, `bitfield`, `request`, `piece`, `cancel`, with length caps from `limits.rs`. An incremental decoder that takes a byte buffer and yields whole messages. Pure, in `pieces.rs`: availability counts, rarest first picker, block bookkeeping, request timeout and reassignment. Edge, in `peer/conn.rs`: one task per peer over any `AsyncRead + AsyncWrite` stream (so MSE and uTP can carry it later), handshake, info hash check, pipelined requests (depth 16), keep-alive, idle timeout. Edge, in `engine/torrent.rs`: announce, connect to peers up to the cap, assemble pieces in memory, hash off thread, write verified pieces, send `have`, ban peers after 3 bad pieces. A small seeder in the test helpers that serves a helper built torrent from memory. An example program, `fetch`, that downloads one .torrent to a directory and exits.
 - **BEPs.** 3.
 - **Tests.** Codec round trip for every message. Truncated and oversized frames. Wrong info hash in the handshake. Randomised: the decoder never panics, and any split of a valid byte stream yields the same messages. Picker: rarest piece chosen, partial pieces finished first, short last piece. Loopback: `fetch` downloads a multi file torrent from the test seeder and the data matches. A test seeder that sends a corrupt piece is banned and the download still completes from a second seeder.
@@ -554,6 +615,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 6: Engine, commands and queries, daemon and CLI
 
+- **Status.** Done. One daemon per data dir, guarded by a lock file.
 - **Scope.** `app/model.rs`, `app/commands.rs`, `app/queries.rs` as in 3.3. `engine/mod.rs`: the session task that owns many torrents, the bounded command channel, the published snapshot. `engine/resume.rs`: save and load resume data, the torrent copy and the config, with atomic writes. `crates/cli`: `ipc.rs` (length prefixed JSON frames, token and version in the first frame, Unix socket and named pipe), `daemon.rs`, `config.rs`, `render.rs`, and every subcommand from section 7 except `mcp` and `select` (milestone 13). Download root confinement in `app`. Auto start. Graceful shutdown. Add `serde` and `serde_json`.
 - **BEPs.** None new.
 - **Tests.** `app` tests with a real engine and the test seeder: add, list, pause, resume, remove, remove with data. Commands return no snapshots (checked by their types). A subdirectory of `..` or an absolute path is rejected. IPC: round trip, wrong token, wrong version, oversized frame, two clients at once. Restart: stop the daemon mid download, start it, the torrent continues and no verified piece is hashed again. Unclean stop: only missing pieces are hashed. Auto start: a command with no daemon running starts one and succeeds. CLI: the existing `cli_definition_is_valid` test covers the grown definition, plus text and JSON rendering tests.
@@ -561,6 +623,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 7: MCP server
 
+- **Status.** Done. 14 tools here, 15 after milestone 13.
 - **Scope.** `crates/cli/src/mcp.rs` with `rmcp` over stdio. The tools from section 6 except `set_file_priority` (milestone 13), 14 in total, each a direct mapping to one `Command` or `Query`. Request origin (CLI or MCP) carried in the IPC frame. The delete gate and the read only flag. Tool annotations. Cleaning of untrusted text in `app::queries`, so the CLI benefits too. Add `rmcp` (and `schemars` if this rmcp version needs it).
 - **BEPs.** None.
 - **Tests.** An in process MCP client lists the tools and gets exactly the expected names and schemas. One call per tool against a daemon with the test seeder. `remove_torrent` with `delete_data` is refused by default and allowed with the config flag. `--read-only` exposes 8 tools. A torrent whose name holds control characters and a very long string comes back cleaned. A test asserts that the set of MCP tools and the set of CLI subcommands cover the same `Command` and `Query` variants, apart from the listed exceptions (`SetConfig`, `Shutdown`).
@@ -568,6 +631,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 8: Seeding, inbound connections and choking
 
+- **Status.** Partial. Waypoint to waypoint seeding over loopback is done. Upload to qBittorrent or Transmission was not tested directly.
 - **Scope.** `engine/listener.rs`: accept inbound TCP on `listen_port`, match the handshake's info hash to a torrent. Serve `request` messages from disk, honour `cancel`. `peer/choke.rs`: the choking algorithm with optimistic unchoke. Interest tracking. `net/rate.rs` and the `SetLimits` command wired through. Seed forever after completion, until the user pauses or removes the torrent (owner decision; a stop policy is post 1.0). Announce `completed` and `stopped`. Replace the test seeder with real waypoint to waypoint tests where that is simpler.
 - **BEPs.** 3.
 - **Tests.** Choker: table driven cases for leeching and seeding, optimistic slot rotation, with time passed in. Two engines on loopback: A seeds, B downloads, data matches. Three engines: a new peer gets data through the optimistic slot. A request for a piece the seeder lacks, or over 16 KiB, drops the peer. Rate limit: a capped transfer stays within 10 percent of the cap. A completed torrent keeps seeding with no stop condition.
@@ -575,6 +639,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 9: MSE encryption
 
+- **Status.** Partial. MSE works with `require` as the default, and a real swarm download completed with it (758 MiB in 44.8 s). The written interop check with qBittorrent and Transmission set to forced encryption was not done.
 - **Scope.** Pure, in `peer/mse.rs`: RC4, a fixed width 768-bit unsigned integer with modular exponentiation, the MSE handshake as a state machine for both roles (bytes in, bytes out, random bytes passed in), key derivation, pad handling, the resynchronisation scan for the verification constant, `crypto_provide` and `crypto_select`. Edge: wrap the peer stream in an RC4 reader and writer. Inbound: tell a plaintext handshake from MSE by the first bytes, find the torrent by the obfuscated info hash. The `encryption` setting with `require` as the default. Count handshake outcomes by cause and show them in `wp status`. Optional: send `supportcrypto=1` or `requirecrypto=1` to trackers.
 - **BEPs.** None (MSE/PE is a de facto standard, specified outside the BEP series).
 - **Tests.** RC4 against the RFC 6229 vectors. Modular exponentiation against values computed once with an independent tool and committed, plus identities (`g^(a*b)` equals both sides of a DH exchange). Initiator against receiver in memory, with every pad length from 0 to 512 at both ends sampled. Truncated and garbage handshakes fail cleanly and within the byte limits. Randomised: the state machine never panics. Two engines on loopback with `require` transfer a torrent. With `require`, a plaintext inbound handshake is dropped. Manual interoperability check, written down: download from and upload to qBittorrent and Transmission with their encryption set to forced.
@@ -582,6 +647,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 10: UDP tracker
 
+- **Status.** Done.
 - **Scope.** Pure, in `tracker/mod.rs`: `connect`, `announce` and `error` packets, connection id lifetime (one minute), retry schedule (15 seconds times 2 to the power n). Edge, in `tracker/client.rs`: one shared UDP socket, transaction id matching, timeouts. Skipped in strict mode and when a proxy is set. If TLS was not ready in milestone 3, HTTPS trackers land here.
 - **BEPs.** 15.
 - **Tests.** Packets byte for byte against the BEP 15 layouts. Wrong transaction id and short packets are ignored. An in test UDP tracker on loopback: normal, lost first packet (retry), expired connection id, error reply. One on demand network test against a real UDP tracker. Strict mode: a torrent with only UDP trackers reports "skipped by strict mode".
@@ -589,6 +655,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 11: Extension protocol, magnet links, metadata exchange and PEX
 
+- **Status.** Done. Metadata fetch was later fixed so it does not stall, and inbound PEX is rate limited.
 - **Scope.** Pure, in `peer/ext.rs`: the extension handshake (reserved bit, `m` dictionary, `metadata_size`, `v`), `ut_metadata` (request, data, reject, 16 KiB pieces, assembled metadata must hash to the info hash before it is parsed), `ut_pex` (added, dropped, flags, at most one message per minute, size caps). Pure, in `magnet.rs`: `xt=urn:btih:` in hex and base32, `dn`, `tr`, `x.pe`, percent decoding. Engine: a torrent can start in a "fetching metadata" state. Private torrents never use PEX. `add` accepts magnet links in the CLI and MCP.
 - **BEPs.** 9, 10, 11, 27.
 - **Tests.** The examples in BEP 9 and BEP 10. Magnet links in hex and base32, with and without trackers, malformed ones. `metadata_size` over the cap is refused. Metadata that does not match the info hash is discarded and the peer is dropped. Two engines on loopback: B adds a magnet link with A's address as `x.pe`, fetches metadata, then downloads. Three engines: C learns of A through PEX from B. A private torrent sends and accepts no PEX.
@@ -596,6 +663,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 12: DHT
 
+- **Status.** Done. The on demand network test bootstraps and finds peers.
 - **Scope.** Pure, in `dht/mod.rs`: KRPC encode and decode (`ping`, `find_node`, `get_peers`, `announce_peer`, errors), compact node info, XOR distance, the routing table (160 buckets, 8 nodes each, good, questionable and bad nodes, bucket refresh), token creation and checking (secret rotated every 5 minutes, previous secret accepted), the iterative lookup as a state machine. Edge, in `dht/node.rs`: one UDP socket task, transaction matching, timeouts, inbound query rate limit, bootstrap from configurable routers, routing table saved to `dht.dat`. Engine: `get_peers` and `announce_peer` per torrent, the `port` peer message, the DHT reserved bit. Off for private torrents, in strict mode and when a proxy is set. Keep the address family out of the routing table and lookup types where it costs nothing, so milestone 15 can add IPv6 without a rewrite.
 - **BEPs.** 5, 27.
 - **Tests.** Every example packet in BEP 5, byte for byte in both directions. Routing table: insertion, full buckets, eviction of bad nodes, closest node search, with time passed in. Tokens: valid, expired, wrong IP. Lookup state machine driven by scripted replies. Randomised: datagrams never panic. Twenty nodes in one process on loopback: a peer announced at one node is found from another. One on demand network test: bootstrap and find peers for a fixture torrent's info hash.
@@ -603,6 +671,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 13: File selection
 
+- **Status.** Done. The parts file is per torrent, `.waypoint.<infohash>.parts` in the torrent's download folder (3.5), not under `torrents/`.
 - **Scope.** Pure, in `app/model.rs`: `FilePriority` (`Skip`, `Normal`, `High`), one per file, `Normal` by default. Pure, in `pieces.rs`: a wanted bitfield built from the file priorities and the piece to file spans (a piece is wanted when any byte of it belongs to a file that is not skipped), a priority per piece (the highest of its files), and a picker that requests only wanted pieces, high before normal, rarest first within a priority. Pure, in `storage/mod.rs`: for each piece, which spans go to real files and which go to the `.parts` file, and the `.parts` index encode and decode. Edge, in `storage/disk.rs`: skipped files are never created. When a verified piece crosses into a skipped file, the bytes that belong to the skipped file are written to `torrents/<infohash>.parts` (3.5). Reads for serving peers and for verify combine the real files and `.parts`, so boundary pieces can still be verified and served. Changing a file from skip to normal or high creates it and moves its bytes out of `.parts`. Changing a file to skip never deletes bytes already on disk. Engine: a torrent is complete when every wanted piece is verified. It then announces `completed` and seeds. The `left` counter in announces counts wanted bytes only. Commands and queries: `SetFilePriority { id, files, priority }`, file priorities in the `Files` query, in resume data and in the snapshot. CLI: `wp select`, and priorities in `wp files`. MCP: the `set_file_priority` write tool, the 15th tool.
 - **BEPs.** 3.
 - **Tests.** Wanted bitfield: files that share pieces, zero length files, every file skipped, one file of one piece. Picker: high pieces before normal, no skipped only piece is ever requested. Storage: a skipped file never appears on disk; a boundary piece is written split between a real file and `.parts`, verifies, and is served back byte for byte; skip to normal rebuilds the file without fetching the boundary pieces again. Two engines on loopback: B skips one file of a multi file torrent, completes with the rest, and A reports B as having every piece B claims. Restart keeps the priorities and the `.parts` file. CLI parsing of index lists and ranges. MCP: `set_file_priority` round trip, and the tool coverage test from milestone 7 now includes `SetFilePriority`.
@@ -610,6 +679,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 14: uTP
 
+- **Status.** Partial. uTP works, with `transport = both` as the default and loopback swarms over uTP only. The written interop check against a reference client with TCP off was not done.
 - **Scope.** Pure, in `utp/mod.rs`: the uTP version 1 packet header (`ST_DATA`, `ST_FIN`, `ST_STATE`, `ST_RESET`, `ST_SYN`), the selective ack extension, sequence and ack numbers with 16 bit wrapping, the connection state machine (connect, established, closing, reset, timeouts) with time passed in, a receive reorder buffer, RTT and timeout estimation, and LEDBAT congestion control (100 ms target delay, base delay history, window growth and decrease, halving on loss). Edge, in `utp/socket.rs`: one shared UDP socket on `listen_port`, demultiplexing by connection id and remote address, each connection exposed as an `AsyncRead + AsyncWrite` stream, so `peer/conn.rs` and MSE run over it unchanged. Engine: inbound accepts both TCP and uTP. Outbound follows the `transport` setting: `both` (default: try uTP first, fall back to TCP when uTP gets no reply within a short timeout) or `tcp` (no uTP). The uTP flag in PEX is read and set. Rate limits and connection caps count uTP peers. uTP is off while a proxy is set, because it is UDP (4.4). `wp peers` and `list_peers` show the transport.
 - **BEPs.** 29.
 - **Tests.** Header codec byte for byte against the BEP 29 layout. Sequence number wrapping at the 16 bit edge. The state machine driven by scripted packets: handshake, data, FIN, RESET, lost SYN, lost FIN. LEDBAT: table driven window changes for rising and falling delay and for loss, with time passed in. Selective ack encode and decode. Randomised: packets never panic, and the reorder buffer delivers any permutation in order. Loopback through a lossy test relay (drops, reorders and duplicates packets at a seeded rate): a byte stream arrives intact. Two engines over uTP only, with `encryption = require`, transfer a torrent. With a proxy set, no uTP socket is opened. Manual interoperability check, written down: download from and upload to qBittorrent and Transmission with TCP turned off on their side.
@@ -617,6 +687,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 15: DHT over IPv6
 
+- **Status.** Partial. Built and tested on `::1`. Unproven on the public internet: the dev machine has no global IPv6.
 - **Scope.** Pure, in `dht/mod.rs`: `nodes6` (38 byte compact IPv6 node info), 18 byte compact IPv6 peers in `values`, the `want` argument (`n4`, `n6`), and a second routing table for IPv6. Edge, in `dht/node.rs`: a second UDP socket on IPv6 when the host has a usable IPv6 address, bootstrap over IPv6, both tables saved in `dht.dat`. Engine: lookups run on both families and the peers are merged. Off under the same rules as the IPv4 DHT: private torrents, strict mode, proxy set.
 - **BEPs.** 32, 27.
 - **Tests.** The BEP 32 examples byte for byte. `want` handling in both directions. Compact IPv6 node and peer parsing, with wrong lengths refused. Twenty nodes on `::1`: a peer announced at one node is found from another. A host without IPv6 runs the IPv4 DHT alone with no errors. One on demand network test: bootstrap over IPv6 where the host supports it.
@@ -624,6 +695,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 16: Performance pass
 
+- **Status.** Done. Every measured target is met (2.2). Not measured: the qBittorrent comparison on a real line, full recheck speed, and memory with one 4 GiB torrent.
 - **Scope.** Build `swarm_bench`. Measure every target in 5.2 before changing anything, over TCP and over uTP. Then, in order of measured gain: endgame mode, adaptive pipeline depth, buffer pool, vectored socket writes, batched `have`, file handle cache, parallel recheck, the uTP send path, lock and channel review under a profiler. Nothing is optimised without a number that shows the need.
 - **BEPs.** None.
 - **Tests.** Endgame: the last wanted blocks are requested from several peers and duplicates are cancelled (pure picker tests plus a loopback test with one slow seeder). Memory cap: a fast seeder and a throttled disk keep partial piece memory under the cap. The small loopback benchmark as an on demand regression test.
@@ -631,6 +703,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 17: Hardening pass
 
+- **Status.** Partial. Done: 14 fuzz targets (5 minutes each locally, one hour each weekly in CI), the cap review, `bind_address`, SOCKS5 with UDP off, `cargo deny` and `cargo audit`, two independent reviews with every finding fixed (2.3). Missing: `bind_device` on Linux, the IPC frame fuzz target, the strict mode packet capture and the 24 hour soak run.
 - **Scope.** `cargo fuzz` targets for bencode, metainfo, peer codec, MSE handshake, extension messages, KRPC (IPv4 and IPv6), uTP packets, tracker responses and IPC frames, each run for at least one hour, with every finding fixed and turned into a regression test. Review every cap in `limits.rs` against its use. Review strict mode end to end with a packet capture: no plaintext BitTorrent bytes leave the machine. `bind_address` (and `bind_device` on Linux) through `net/dial.rs`, for TCP and UDP sockets alike, with the no fallback rule. The SOCKS5 proxy in `net/socks5.rs`, required for 1.0: connect with and without username and password, remote hostname resolution, and every UDP feature (UDP trackers, DHT, uTP) switched off while it is set. `deny.toml` and `cargo audit` set up locally. A 24 hour soak run with several torrents: no growth in memory, no stuck tasks. Draft the threat model for SECURITY.md from section 4.
 - **BEPs.** None.
 - **Tests.** Regression tests from fuzz findings. Bind to an address that does not exist: nothing connects and the status says why. Strict mode: tracker and DHT tasks are never started (asserted in an engine test). SOCKS5: an in test SOCKS5 server, a transfer through it, authentication success and failure, hostnames sent to the proxy and never resolved locally, and proof that no UDP socket is opened.
@@ -638,6 +711,7 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 18: Open source release
 
+- **Status.** Partial. README.md, CONTRIBUTING.md, SECURITY.md and the release workflow are in place. Remaining: tag `v0.1.0`.
 See section 9.2. The repo itself is already public by then (milestone 0, section 9.1).
 
 - **Done when.** README.md, CONTRIBUTING.md and SECURITY.md are in place, and a tagged release has downloadable binaries with checksums.
@@ -652,15 +726,15 @@ The owner decided to publish the repo now instead of at the last milestone. The 
 2. **Housekeeping. Done.** `.horadric/` is in `.gitignore` (done). Commit `Cargo.lock`, because `wp` is a binary. Check the tree for secrets and personal paths before the first push.
 3. **Branch rename. Done.** The local branch is `master` and the main branch is `main`. Rename before the first push: `git branch -m master main`.
 4. **Create the repo. Repo created and pushed. Still to do: branch protection, private vulnerability reporting, Dependabot alerts, topics.** Public repo `waypoint` under the "Mopra" account, then push `main`. Turn on branch protection for `main` (CI must pass), private vulnerability reporting and Dependabot alerts. Add topics such as `bittorrent`, `rust`, `mcp`, `cli`.
-5. **CI with GitHub Actions. Running and green. Still to do: `cargo deny check` and the weekly scheduled audit.** On `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
+5. **CI with GitHub Actions. Done and green, `cargo deny check` and the weekly scheduled run included. A weekly fuzz workflow runs every target for an hour.** On `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
 
 ### 9.2 Release, in milestone 18
 
-1. **README.md.** Rewrite for users: what it is, install, quick start with the CLI, MCP setup snippet, the settings, and an honest security section taken from section 4 (what MSE is and is not, what peers and trackers see, what turns off behind a proxy). No "completely encrypted" claim without the qualifier.
+1. **README.md. Done.** Rewrite for users: what it is, install, quick start with the CLI, MCP setup snippet, the settings, and an honest security section taken from section 4 (what MSE is and is not, what peers and trackers see, what turns off behind a proxy). No "completely encrypted" claim without the qualifier.
 2. **CONTRIBUTING.md.** The rules from CLAUDE.md in plain form: hand written protocol, the allowed crate list and how to propose a new one, pure code inside and IO at the edge, tests with every change, no `unsafe`, no em dashes.
 3. **SECURITY.md.** Threat model, what is in and out of scope, how to report a vulnerability privately (GitHub private advisories), supported versions.
 4. **Release binaries.** A workflow triggered by a `v*` tag builds `wp` in release mode for Windows x86_64, Linux x86_64, macOS arm64 and macOS x86_64, and attaches the archives and a SHA-256 checksum file to a GitHub release. GitHub release binaries are the only distribution channel. Nothing is published to crates.io (owner decision), so the package names `bencode` and `waypoint` can stay.
-5. **First release.** Tag `v0.1.0` once CI is green.
+5. **First release.** Tag `v0.1.0` once CI is green. Not done yet (section 10).
 
 **Legal note.** waypoint is a content neutral tool, like a web browser or an FTP client. It does not find, index or recommend content. The README will say so, and will say that users are responsible for what they share. All development, tests, benchmarks and examples in this repo use only legal torrents: Linux distribution images, public domain recordings and data generated by the test helpers. Real .torrent fixtures are limited to freely licensed content.
 
@@ -668,8 +742,11 @@ The owner decided to publish the repo now instead of at the last milestone. The 
 
 All earlier questions are answered and folded into the plan: the extra crates (4.6), the license, going public in milestone 0, the README.md pointer, `.horadric/`, the new core modules (3.2), `encryption = require` and the honest wording (4.1, 4.2), strict mode as opt in (4.3), daemon auto start (7), GitHub release binaries only (9.2), seeding forever with a policy after 1.0 (section 1), file selection in 1.0 (milestone 13), uTP and IPv6 DHT in 1.0 (milestones 14 and 15), and SOCKS5 in 1.0 (milestone 17).
 
-New questions, none of them blocking current work:
+Open questions, none of them blocking:
 
-1. **Outbound transport default (before milestone 14).** The plan proposes `transport = "both"`, trying uTP first and falling back to TCP, as libtorrent does. TCP first is the alternative: simpler, and it reaches most of the swarm, but it ignores uTP's politer congestion control. Is uTP first the right default?
-2. **Shape of the seeding policy (after 1.0).** Which stop conditions: a share ratio, a seeding time, or both, whichever comes first? Global only, or global with per torrent overrides? When a condition is met, pause the torrent or remove it (keeping the data)? Nothing is built until this is answered.
-3. **File selection at add time (milestone 13, optional).** The plan selects files with `wp add --paused`, `wp select`, `wp resume`. Should `wp add` and `add_torrent` also take a file list directly, for example `--only 0,3`? It saves a step for .torrent files but cannot work for magnet links before metadata arrives.
+1. **Tag v0.1.0 now?** Milestones 0 to 17 are in and CI is green. The gaps in 2.4 remain: no direct interop test with qBittorrent or Transmission, no soak run, no strict mode packet capture, IPv6 DHT unproven on the internet. Tag now and list them as known issues in the release notes, or close some first (the soak run and one interop check are the cheapest)?
+2. **Confirm the outbound transport default.** The code ships `transport = "both"`: uTP first with a 3 second try, then TCP, as libtorrent does. TCP first is the alternative: simpler, and it reaches most of the swarm, but it ignores uTP's politer congestion control. Keep uTP first?
+3. **Shape of the seeding policy (after 1.0).** A global `seed_ratio` exists, unset by default. Should a seeding time limit join it, whichever comes first? Global only, or with per torrent overrides? When a condition is met, stop the torrent (today's behaviour) or remove it, keeping the data?
+4. **File selection at add time.** Files are selected with `wp add --paused`, `wp select`, `wp resume`. Should `wp add` and `add_torrent` also take a file list directly, for example `--only 0,3`? It saves a step for .torrent files but cannot work for magnet links before metadata arrives.
+5. **Settings that need a restart.** Proxy, bind address, transport and listen port apply only after a daemon restart, and `wp config set` says so. Is that acceptable for 1.0, or should the daemon rebind live?
+6. **`bind_device` on Linux.** Section 4.4 offers it, but it is not built. Build it before 1.0, or drop it from 4.4 and point at a firewall rule as the real kill switch?
