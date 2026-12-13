@@ -7,3 +7,6 @@ repository.workspace = true
 description = "Hand-written bencode encoder and decoder."
 
 [dependencies]
+
+[lints]
+workspace = true

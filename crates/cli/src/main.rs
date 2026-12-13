@@ -1,4 +1,11 @@
 //! wp: the waypoint command line client. It will talk to the daemon.
+#![forbid(unsafe_code)]
+
+mod config;
+mod daemon;
+mod ipc;
+mod mcp;
+mod render;
 
 use clap::{Parser, Subcommand};
 

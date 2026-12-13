@@ -5,10 +5,10 @@ A BitTorrent client written from scratch in Rust, with a CLI (`wp`) and a built-
 ## Architecture
 
 - `crates/bencode`: bencode encode and decode. No dependencies, ever.
-- `crates/core` (`waypoint-core`): metainfo, magnet, tracker, peer wire, piece manager, storage, DHT. One module each.
-- `crates/cli` (`waypoint`, binary `wp`): clap CLI that talks to the daemon, plus an `mcp` subcommand.
+- `crates/core` (`waypoint-core`): one module per protocol area (`metainfo`, `magnet`, `tracker`, `peer`, `pieces`, `storage`, `dht`), plus `limits` (every cap), `net` (dial, HTTP, rate), `engine` (session and torrent tasks) and `app` (commands and queries). The module tree is in PLAN.md section 3.2.
+- `crates/cli` (`waypoint`, binary `wp`): clap CLI and MCP server, two thin adapters that talk to the daemon over local IPC.
 
-Protocol parsing is pure functions over bytes, easy to unit test. Networking and disk IO stay at the edges and call into the pure code, never the other way round.
+Light Onion: protocol parsing is pure functions over bytes, easy to unit test. In a directory module, `mod.rs` is pure and `client.rs`, `conn.rs`, `disk.rs`, `node.rs` are the IO edge. Pure code never imports tokio, `std::fs` or socket types. Light CQRS: commands in `app::commands`, queries in `app::queries`, both adapters call only those.
 
 ## Rules
 

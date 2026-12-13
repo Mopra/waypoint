@@ -1,4 +1,5 @@
 //! Bencode encoding and decoding, written by hand with no dependencies.
+#![forbid(unsafe_code)]
 //!
 //! Pure functions over byte slices: no IO lives here.
 
