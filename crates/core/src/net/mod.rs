@@ -3,3 +3,4 @@
 pub mod dial;
 pub mod http;
 pub mod rate;
+pub mod socks5;
