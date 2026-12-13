@@ -1,6 +1,6 @@
 # waypoint implementation plan
 
-This file replaces the short build plan in README.md as the working plan. README.md and CLAUDE.md stay untouched until the owner decides otherwise (see open questions).
+This file replaces the short build plan in README.md as the working plan. README.md points here, and CLAUDE.md carries the approved crate list from 4.6.
 
 Contents:
 
@@ -49,7 +49,7 @@ These may come after version 1.0. They are listed so nobody builds them early.
 
 ## 2. Current state
 
-Checked on the working tree. Nothing is committed yet. Branch is `master`.
+Checked on the working tree. Nothing is committed yet. Branch is `master`, renamed to `main` when the repo goes public (milestone 0).
 
 | Crate | What exists | What works | Tests |
 | --- | --- | --- | --- |
@@ -60,10 +60,10 @@ Checked on the working tree. Nothing is committed yet. Branch is `master`.
 Other facts:
 
 - `cargo test` passes: 1 test in total. `cargo build` is clean.
-- Workspace: edition 2024, resolver 3, license field `MIT`.
-- Of the four allowed crates, clap and tokio are in use. `sha1` and `rmcp` are not added yet.
-- No test fixtures, no CI, no LICENSE file, no `#![forbid(unsafe_code)]`.
-- `.horadric/` is untracked tool state and is not in `.gitignore`.
+- Workspace: edition 2024, resolver 3, license field `MIT OR Apache-2.0`, with `LICENSE-MIT` and `LICENSE-APACHE` in the repo root.
+- Of the approved crates (4.6), clap and tokio are in use. The others are not added yet.
+- No test fixtures, no `#![forbid(unsafe_code)]`. CI is being set up as part of milestone 0.
+- `.horadric/` is untracked tool state and is listed in `.gitignore`.
 - `crates/core/src/dht.rs` says it will hold metadata exchange (BEP 9). This plan moves BEP 9 to the peer module, because it is a peer wire extension, not a DHT feature.
 
 Summary: the project is a compiling scaffold. Every milestone below starts from zero code in its area.
@@ -135,7 +135,7 @@ crates/cli/src/
   config.rs                      config file and data directory paths
 ```
 
-The seven modules named in CLAUDE.md stay, one per protocol area. Some become directories so the pure part and the edge part sit side by side. Three modules are new: `app`, `engine` and `net`. MSE lives inside `peer`. This needs the owner's nod (open question 2).
+The seven modules named in CLAUDE.md stay, one per protocol area. Some become directories so the pure part and the edge part sit side by side. Three modules are new: `app`, `engine` and `net`. MSE lives inside `peer`. This needs the owner's nod (open question 1).
 
 No new crates are added for layers. The rings are modules, checked by one test.
 
@@ -256,7 +256,7 @@ What strict mode costs:
 - Fewer peers in general, so slower downloads.
 - `wp status` must say why a torrent has no peers ("3 trackers skipped by strict mode"), so the user is not left guessing.
 
-Strict mode only makes sense if the TLS crate is approved. Without TLS there is no encrypted tracker at all.
+Strict mode depends on the approved TLS stack (4.6). Without TLS there is no encrypted tracker at all.
 
 ### 4.4 Network privacy options (later, optional)
 
@@ -289,28 +289,28 @@ Both go through `net/dial.rs`, the single function that opens outbound sockets. 
 - **Arithmetic.** Offsets and lengths use checked arithmetic. Slicing uses `get(..)`, never unchecked indexing on untrusted offsets.
 - **No `unsafe`.** `#![forbid(unsafe_code)]` at the top of all three crates, from milestone 0.
 - **No panics on input.** Parsers return `Result`. Clippy lints deny `unwrap`, `expect` and indexing in pure protocol modules.
-- **Randomised and fuzz tests.** Every parser gets a randomised test in the normal test suite (a small seeded xorshift generator written in the test helpers, no crate): random bytes never panic, and `decode(encode(x)) == x`. `cargo fuzz` targets for bencode, the peer message codec, the MSE handshake, KRPC and tracker responses live in a `fuzz/` directory outside the workspace (owner decision, 4.6).
+- **Randomised and fuzz tests.** Every parser gets a randomised test in the normal test suite (a small seeded xorshift generator written in the test helpers, no crate): random bytes never panic, and `decode(encode(x)) == x`. `cargo fuzz` targets for bencode, the peer message codec, the MSE handshake, KRPC and tracker responses live in a `fuzz/` directory outside the workspace (approved, 4.6).
 - **Hash before complete.** Blocks of a piece are held in memory until the piece is whole. It is hashed, and only a verified piece is written to its file and marked complete. Unverified data never reaches the final files. A peer that sends bad pieces is banned after 3 failures.
 - **Swarm hygiene.** Handshake timeout, idle timeout, per IP connection limit, DHT query rate limit, DHT token check before accepting `announce_peer`.
 - **Supply chain.** `cargo audit` and `cargo deny` run in CI. `deny.toml` holds a license allowlist and a ban list that names known bencode, torrent and DHT crates, so the "write the protocol yourself" rule is enforced by a machine.
 - **Untrusted text.** Torrent names, file names, tracker messages and peer client names come from strangers. They are stripped of control characters and length capped before they reach the terminal or an MCP result (see section 6).
 
-### 4.6 Crates beyond the allowed four: owner decision needed
+### 4.6 Crates beyond the original four: decided
 
-Allowed today: tokio, sha1, clap, rmcp. Nothing below is assumed approved.
+Allowed from the start: tokio, sha1, clap, rmcp. The owner has decided on every crate in the table below. Anything not marked approved still needs a new decision before it is added.
 
 Hand written under the "write the protocol yourself" rule, no crate needed: RC4, 768-bit modular exponentiation, the MSE handshake, HTTP/1.1 GET, URL and percent encoding, hex and base32, SOCKS5, token bucket, logging, error types, platform directory lookup.
 
-| Crate | Needed for | First needed | Without it | Recommendation |
+| Crate | Needed for | First needed | Without it | Status |
 | --- | --- | --- | --- | --- |
-| `getrandom` | Secure random bytes: DH private keys, MSE padding, peer id, DHT node id, tracker and IPC tokens. `std` has no stable random API, and reading the OS source by hand needs `unsafe` on Windows. | Milestone 3 (peer id), critical in 9 | No safe source of randomness. MSE cannot be done properly. | Approve. Tiny, widely audited. |
-| `rustls`, `tokio-rustls`, `webpki-roots` | HTTPS trackers. TLS is far too large and risky to hand write. | Milestone 3 (can slip to 10) | HTTP and UDP trackers only. Strict mode is pointless. Many trackers today are HTTPS only. | Approve, with the `ring` crypto provider for simple builds on Windows. `webpki-roots` ships Mozilla's root list and avoids OS calls. |
-| `serde`, `serde_json` | MCP tool arguments and results. rmcp uses serde for these in practice. Also the IPC frames and `config.json`, from one derive on the `app` types. | Milestone 6 | A hand written JSON codec, and the same types described twice. | Approve. They arrive with rmcp anyway. |
-| `schemars` | JSON schemas for MCP tool parameters, as rmcp's tool macros expect. Confirm against the rmcp version chosen in milestone 7. | Milestone 7 | Hand written schemas for about 14 tools. | Approve if the rmcp version needs it. |
-| `libfuzzer-sys` through `cargo fuzz` | Coverage guided fuzzing. Development only, nightly toolchain, lives outside the workspace and never ships in `wp`. | Milestone 14 | Randomised tests only. | Approve as a dev tool. |
-| `sha2` | BitTorrent v2 (BEP 52). | Not in this plan | No v2. Hybrid torrents still work as v1. | Not now. Decide if v2 is ever scheduled. |
-| `bytes` | Reference counted buffers. Already a transitive dependency of tokio. | Milestone 13 at the earliest | `Arc<[u8]>` and a small buffer pool do the same job. | Not now. Revisit only if profiling shows a need. |
-| `proptest`, `criterion`, `tracing`, `anyhow`, `thiserror`, `toml`, `dirs`, `socket2` | Convenience. | Never | Small hand written code covers each. | Do not add. |
+| `getrandom` | Secure random bytes: DH private keys, MSE padding, peer id, DHT node id, tracker and IPC tokens. `std` has no stable random API, and reading the OS source by hand needs `unsafe` on Windows. | Milestone 3 (peer id), critical in 9 | No safe source of randomness. MSE cannot be done properly. | Approved. Tiny, widely audited. |
+| `rustls`, `tokio-rustls`, `webpki-roots` | HTTPS trackers. TLS is far too large and risky to hand write. | Milestone 3 (can slip to 10) | HTTP and UDP trackers only. Strict mode is pointless. Many trackers today are HTTPS only. | Approved, with the `ring` crypto provider for simple builds on Windows. `webpki-roots` ships Mozilla's root list and avoids OS calls. |
+| `serde`, `serde_json` | MCP tool arguments and results. rmcp uses serde for these in practice. Also the IPC frames and `config.json`, from one derive on the `app` types. | Milestone 6 | A hand written JSON codec, and the same types described twice. | Approved. They arrive with rmcp anyway. |
+| `schemars` | JSON schemas for MCP tool parameters, as rmcp's tool macros expect. Confirm against the rmcp version chosen in milestone 7. | Milestone 7 | Hand written schemas for about 14 tools. | Approved, only if the chosen rmcp version needs it. |
+| `libfuzzer-sys` through `cargo fuzz` | Coverage guided fuzzing. Development only, nightly toolchain, lives outside the workspace and never ships in `wp`. | Milestone 14 | Randomised tests only. | Approved as a dev tool, outside the workspace. |
+| `sha2` | BitTorrent v2 (BEP 52). | Not in this plan | No v2. Hybrid torrents still work as v1. | Not approved. Decide if v2 is ever scheduled. |
+| `bytes` | Reference counted buffers. Already a transitive dependency of tokio. | Milestone 13 at the earliest | `Arc<[u8]>` and a small buffer pool do the same job. | Not approved. Revisit only if profiling shows a need. |
+| `proptest`, `criterion`, `tracing`, `anyhow`, `thiserror`, `toml`, `dirs`, `socket2` | Convenience. | Never | Small hand written code covers each. | Not approved. Do not add. |
 
 `cargo audit` and `cargo deny` are CI tools, not dependencies of the code.
 
@@ -452,7 +452,7 @@ Daemon lifecycle:
 
 ### 8.2 Order, and what changed from README.md
 
-README.md has seven steps: bencode, metainfo and magnets, trackers, peer wire, piece manager, DHT and metadata, then daemon with CLI and MCP. This plan keeps that spine and makes five changes:
+The short outline in README.md has seven steps: bencode, metainfo and magnets, trackers, peer wire, piece manager, DHT and metadata, then daemon with CLI and MCP. This plan keeps that spine and makes five changes:
 
 1. **Storage and verification come before the first download.** A download is not done until verified pieces are on disk. Storage is also fully testable offline, so it is cheap to land first.
 2. **Daemon, CLI and MCP move up, right after the first download.** "AI first" is a headline goal. Every later feature then lands with its command, query and MCP tool in the same milestone, and can be tried by hand.
@@ -464,10 +464,22 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 0: Foundations
 
-- **Scope.** `#![forbid(unsafe_code)]` in all three crates. Workspace lints (clippy, deny warnings). `crates/core/src/limits.rs`. The layering test from 3.1. A test helper module: seeded xorshift generator, and a builder that makes a small torrent (single file and multi file) from bytes in memory. A `tests/fixtures/` directory with two or three real .torrent files of freely licensed content (a Debian netinst ISO, an Ubuntu ISO, one multi file torrent). The owner answers open questions 1 and 2 before milestone 3.
+- **Scope.** `#![forbid(unsafe_code)]` in all three crates. Workspace lints (clippy, deny warnings). `crates/core/src/limits.rs`. The layering test from 3.1. A test helper module: seeded xorshift generator, and a builder that makes a small torrent (single file and multi file) from bytes in memory. A `tests/fixtures/` directory with two or three real .torrent files of freely licensed content (a Debian netinst ISO, an Ubuntu ISO, one multi file torrent). The owner answers open question 1 before milestone 3.
+- **Going public (moved here from milestone 15, owner decision).** The repo is public from the start, so CI runs on three operating systems from the first commit. Details are in section 9.1.
+
+| Task | Status |
+| --- | --- |
+| License decided as `MIT OR Apache-2.0`, `LICENSE-MIT` and `LICENSE-APACHE` added, workspace license and repository fields set | Done |
+| `.horadric/` added to `.gitignore` | Done |
+| README.md points at PLAN.md and has a License section | Done |
+| Check the tree for secrets and personal paths, commit `Cargo.lock`, first commit | In progress |
+| Rename `master` to `main` | In progress |
+| Create the public repo `Mopra/waypoint` and push `main` | In progress |
+| CI with GitHub Actions on Windows, Linux and macOS | In progress |
+
 - **BEPs.** None.
 - **Tests.** Layering test passes on the empty modules. Fixture files load as bytes.
-- **Done when.** The three crates forbid `unsafe`, lints are on, fixtures are in place, and the first commit exists.
+- **Done when.** The three crates forbid `unsafe`, lints are on, fixtures are in place, the first commit exists, `github.com/Mopra/waypoint` is public on `main`, and CI is green on three operating systems.
 
 ### Milestone 1: Bencode
 
@@ -485,10 +497,10 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 3: HTTP tracker
 
-- **Scope.** Pure, in `tracker/mod.rs`: build the announce URL (percent encoded `info_hash` and `peer_id`, `port`, `uploaded`, `downloaded`, `left`, `event`, `compact=1`, `numwant`, `key`), parse the response (`interval`, `min interval`, compact `peers`, `peers6`, the older dictionary peer list, `failure reason`, `warning message`), tier ordering with HTTPS first. Peer id as `-WP0001-` plus 12 random bytes. Edge: `net/dial.rs` (one function for outbound TCP, with timeouts), `net/http.rs` (HTTP/1.1 GET, `Connection: close`, `Accept-Encoding: identity`, `Content-Length` and chunked bodies, at most 3 redirects, never from HTTPS to HTTP, body cap), `tracker/client.rs`. Add tokio and (if approved) `getrandom` and the rustls stack to `waypoint-core`.
+- **Scope.** Pure, in `tracker/mod.rs`: build the announce URL (percent encoded `info_hash` and `peer_id`, `port`, `uploaded`, `downloaded`, `left`, `event`, `compact=1`, `numwant`, `key`), parse the response (`interval`, `min interval`, compact `peers`, `peers6`, the older dictionary peer list, `failure reason`, `warning message`), tier ordering with HTTPS first. Peer id as `-WP0001-` plus 12 random bytes. Edge: `net/dial.rs` (one function for outbound TCP, with timeouts), `net/http.rs` (HTTP/1.1 GET, `Connection: close`, `Accept-Encoding: identity`, `Content-Length` and chunked bodies, at most 3 redirects, never from HTTPS to HTTP, body cap), `tracker/client.rs`. Add tokio, `getrandom` and the rustls stack to `waypoint-core`.
 - **BEPs.** 3, 7, 12, 20, 23.
 - **Tests.** URL building against hand checked strings, including bytes that need escaping. Response parsing against captured real responses and the BEP 23 layout. Failure responses. An in test HTTP server on loopback for the client: normal, chunked, redirect, oversized body, slow server (timeout). One network test, marked `#[ignore]` and run on demand, announces to a real tracker for a fixture torrent.
-- **Done when.** The on demand network test returns a non empty peer list for a fixture torrent. If TLS is approved, the same over HTTPS.
+- **Done when.** The on demand network test returns a non empty peer list for a fixture torrent, and the same over HTTPS.
 
 ### Milestone 4: Storage and verification
 
@@ -506,14 +518,14 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 6: Engine, commands and queries, daemon and CLI
 
-- **Scope.** `app/model.rs`, `app/commands.rs`, `app/queries.rs` as in 3.3. `engine/mod.rs`: the session task that owns many torrents, the bounded command channel, the published snapshot. `engine/resume.rs`: save and load resume data, the torrent copy and the config, with atomic writes. `crates/cli`: `ipc.rs` (length prefixed JSON frames, token and version in the first frame, Unix socket and named pipe), `daemon.rs`, `config.rs`, `render.rs`, and every subcommand from section 7 except `mcp`. Download root confinement in `app`. Auto start. Graceful shutdown. Add `serde` and `serde_json` if approved.
+- **Scope.** `app/model.rs`, `app/commands.rs`, `app/queries.rs` as in 3.3. `engine/mod.rs`: the session task that owns many torrents, the bounded command channel, the published snapshot. `engine/resume.rs`: save and load resume data, the torrent copy and the config, with atomic writes. `crates/cli`: `ipc.rs` (length prefixed JSON frames, token and version in the first frame, Unix socket and named pipe), `daemon.rs`, `config.rs`, `render.rs`, and every subcommand from section 7 except `mcp`. Download root confinement in `app`. Auto start. Graceful shutdown. Add `serde` and `serde_json`.
 - **BEPs.** None new.
 - **Tests.** `app` tests with a real engine and the test seeder: add, list, pause, resume, remove, remove with data. Commands return no snapshots (checked by their types). A subdirectory of `..` or an absolute path is rejected. IPC: round trip, wrong token, wrong version, oversized frame, two clients at once. Restart: stop the daemon mid download, start it, the torrent continues and no verified piece is hashed again. Unclean stop: only missing pieces are hashed. CLI: the existing `cli_definition_is_valid` test covers the grown definition, plus text and JSON rendering tests.
 - **Done when.** In a terminal: `wp add <file>`, `wp list`, `wp status`, `wp pause`, `wp resume`, `wp stop`, then `wp list` again shows the torrent with its progress kept.
 
 ### Milestone 7: MCP server
 
-- **Scope.** `crates/cli/src/mcp.rs` with `rmcp` over stdio. The 14 tools from section 6, each a direct mapping to one `Command` or `Query`. Request origin (CLI or MCP) carried in the IPC frame. The delete gate and the read only flag. Tool annotations. Cleaning of untrusted text in `app::queries`, so the CLI benefits too. Add `rmcp` (and `schemars` if needed and approved).
+- **Scope.** `crates/cli/src/mcp.rs` with `rmcp` over stdio. The 14 tools from section 6, each a direct mapping to one `Command` or `Query`. Request origin (CLI or MCP) carried in the IPC frame. The delete gate and the read only flag. Tool annotations. Cleaning of untrusted text in `app::queries`, so the CLI benefits too. Add `rmcp` (and `schemars` if this rmcp version needs it).
 - **BEPs.** None.
 - **Tests.** An in process MCP client lists the tools and gets exactly the expected names and schemas. One call per tool against a daemon with the test seeder. `remove_torrent` with `delete_data` is refused by default and allowed with the config flag. `--read-only` exposes 8 tools. A torrent whose name holds control characters and a very long string comes back cleaned. A test asserts that the set of MCP tools and the set of CLI subcommands cover the same `Command` and `Query` variants, apart from the listed exceptions (`SetConfig`, `Shutdown`).
 - **Done when.** An AI client configured with `wp mcp` adds a legal torrent, reports its progress and pauses it, with no CLI use.
@@ -562,47 +574,49 @@ Each milestone ends with `cargo test` green, `cargo build` and `cargo clippy` cl
 
 ### Milestone 14: Hardening pass
 
-- **Scope.** `cargo fuzz` targets for bencode, metainfo, peer codec, MSE handshake, extension messages, KRPC, tracker responses and IPC frames (if approved), each run for at least one hour, with every finding fixed and turned into a regression test. Review every cap in `limits.rs` against its use. Review strict mode end to end with a packet capture: no plaintext BitTorrent bytes leave the machine. `bind_address` (and `bind_device` on Linux) through `net/dial.rs`, with the no fallback rule. `deny.toml` and `cargo audit` set up locally. A 24 hour soak run with several torrents: no growth in memory, no stuck tasks. Draft the threat model for SECURITY.md from section 4. Optional, only if the owner wants it for 1.0: the SOCKS5 proxy.
+- **Scope.** `cargo fuzz` targets for bencode, metainfo, peer codec, MSE handshake, extension messages, KRPC, tracker responses and IPC frames, each run for at least one hour, with every finding fixed and turned into a regression test. Review every cap in `limits.rs` against its use. Review strict mode end to end with a packet capture: no plaintext BitTorrent bytes leave the machine. `bind_address` (and `bind_device` on Linux) through `net/dial.rs`, with the no fallback rule. `deny.toml` and `cargo audit` set up locally. A 24 hour soak run with several torrents: no growth in memory, no stuck tasks. Draft the threat model for SECURITY.md from section 4. Optional, only if the owner wants it for 1.0: the SOCKS5 proxy.
 - **BEPs.** None.
 - **Tests.** Regression tests from fuzz findings. Bind to an address that does not exist: nothing connects and the status says why. Strict mode: tracker and DHT tasks are never started (asserted in an engine test). If SOCKS5 is built: an in test SOCKS5 server, a transfer through it, and proof that no UDP socket is opened.
 - **Done when.** Fuzz targets run clean for an hour each, the soak run is flat, and the packet capture in strict mode shows only TLS and MSE traffic.
 
 ### Milestone 15: Open source release
 
-See section 9.
+See section 9.2. The repo itself is already public by then (milestone 0, section 9.1).
 
-- **Done when.** `github.com/Mopra/waypoint` is public, CI is green on three operating systems, and a tagged release has downloadable binaries with checksums.
+- **Done when.** README.md, CONTRIBUTING.md and SECURITY.md are in place, and a tagged release has downloadable binaries with checksums.
 
 ## 9. Open source release
 
-Checklist for milestone 15:
+The owner decided to publish the repo now instead of at the last milestone. The work is split in two: what happens in milestone 0, and what stays in milestone 15.
 
-1. **License (owner decision).** `Cargo.toml` says `MIT` today. Recommendation: `MIT OR Apache-2.0`, the Rust norm. Apache-2.0 adds a patent grant, MIT keeps it simple for everyone else. Add `LICENSE-MIT` and `LICENSE-APACHE` and update the workspace license field.
-2. **README.md.** Rewrite for users: what it is, install, quick start with the CLI, MCP setup snippet, the settings, and an honest security section taken from section 4 (what MSE is and is not, what peers and trackers see). No "completely encrypted" claim without the qualifier.
-3. **CONTRIBUTING.md.** The rules from CLAUDE.md in plain form: hand written protocol, the allowed crate list and how to propose a new one, pure code inside and IO at the edge, tests with every change, no `unsafe`, no em dashes.
-4. **SECURITY.md.** Threat model, what is in and out of scope, how to report a vulnerability privately (GitHub private advisories), supported versions.
-5. **Housekeeping.** Add `.horadric/` to `.gitignore` (owner decision). Commit `Cargo.lock`, because `wp` is a binary. Check the history for secrets and personal paths before the first push.
-6. **CI with GitHub Actions**, on `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
-7. **Release binaries.** A workflow triggered by a `v*` tag builds `wp` in release mode for Windows x86_64, Linux x86_64, macOS arm64 and macOS x86_64, and attaches the archives and a SHA-256 checksum file to a GitHub release.
-8. **Branch rename.** The local branch is `master` and the intended main branch is `main`. Rename before the first push: `git branch -m master main`.
-9. **Create the repo.** Public repo `waypoint` under the "Mopra" account, then push `main`. Turn on branch protection for `main` (CI must pass), private vulnerability reporting and Dependabot alerts. Add topics such as `bittorrent`, `rust`, `mcp`, `cli`.
-10. **First release.** Tag `v0.1.0` once CI is green.
+### 9.1 Going public, in milestone 0
+
+1. **License. Done.** Dual licensed, `MIT OR Apache-2.0`, the Rust norm. Apache-2.0 adds a patent grant, MIT keeps it simple for everyone else. `LICENSE-MIT` and `LICENSE-APACHE` are in the repo root, and the workspace license field is set. README.md has a License section with the standard contribution clause.
+2. **Housekeeping. In progress.** `.horadric/` is in `.gitignore` (done). Commit `Cargo.lock`, because `wp` is a binary. Check the tree for secrets and personal paths before the first push.
+3. **Branch rename. In progress.** The local branch is `master` and the main branch is `main`. Rename before the first push: `git branch -m master main`.
+4. **Create the repo. In progress.** Public repo `waypoint` under the "Mopra" account, then push `main`. Turn on branch protection for `main` (CI must pass), private vulnerability reporting and Dependabot alerts. Add topics such as `bittorrent`, `rust`, `mcp`, `cli`.
+5. **CI with GitHub Actions. In progress.** On `windows-latest`, `ubuntu-latest` and `macos-latest`: `cargo build`, `cargo test`, `cargo clippy` with warnings denied, `cargo fmt` check. One Linux job for `cargo audit` and `cargo deny check`. A weekly scheduled audit run.
+
+### 9.2 Release, in milestone 15
+
+1. **README.md.** Rewrite for users: what it is, install, quick start with the CLI, MCP setup snippet, the settings, and an honest security section taken from section 4 (what MSE is and is not, what peers and trackers see). No "completely encrypted" claim without the qualifier.
+2. **CONTRIBUTING.md.** The rules from CLAUDE.md in plain form: hand written protocol, the allowed crate list and how to propose a new one, pure code inside and IO at the edge, tests with every change, no `unsafe`, no em dashes.
+3. **SECURITY.md.** Threat model, what is in and out of scope, how to report a vulnerability privately (GitHub private advisories), supported versions.
+4. **Release binaries.** A workflow triggered by a `v*` tag builds `wp` in release mode for Windows x86_64, Linux x86_64, macOS arm64 and macOS x86_64, and attaches the archives and a SHA-256 checksum file to a GitHub release.
+5. **First release.** Tag `v0.1.0` once CI is green.
 
 **Legal note.** waypoint is a content neutral tool, like a web browser or an FTP client. It does not find, index or recommend content. The README will say so, and will say that users are responsible for what they share. All development, tests, benchmarks and examples in this repo use only legal torrents: Linux distribution images and data generated by the test helpers. Real .torrent fixtures are limited to freely licensed content.
 
 ## 10. Open questions for the owner
 
-1. **Dependencies.** Do you approve the crates in 4.6: `getrandom`, the `rustls` stack (`rustls`, `tokio-rustls`, `webpki-roots`), `serde` with `serde_json`, `schemars` if rmcp needs it, and `cargo fuzz` as a dev tool? Milestone 3 needs the answer for `getrandom` and TLS, milestone 6 for serde.
-2. **New core modules.** CLAUDE.md lists seven modules in `crates/core`. This plan adds `app`, `engine`, `net` and `limits`, puts MSE and metadata exchange inside `peer`, and turns four modules into directories. Is that acceptable, and should CLAUDE.md be updated to match?
-3. **Encryption wording and default.** Do you accept `encryption = require` as the default, knowing it loses peers that have encryption off? And do you accept the honest wording in 4.1 in place of "completely encrypted"?
-4. **Strict mode.** Is `privacy = "standard"` the right default, with strict as an opt in? Strict by default would break most magnet links.
-5. **License.** Keep `MIT`, or move to `MIT OR Apache-2.0`?
-6. **Daemon auto start.** Should `wp add` and `wp mcp` start the daemon on their own (recommended), or should the user always run `wp daemon` first?
-7. **When to go public.** At milestone 15 as planned, or early (after milestone 1 or 2) so CI runs on three operating systems from the start? Early is better for quality. Late hides unfinished work.
-8. **crates.io.** GitHub release binaries only, or also publish to crates.io? The names `bencode` and `waypoint` are probably taken there, so publishing would mean renaming the packages.
-9. **Seeding default.** Seed forever, or stop at a ratio (for example 2.0) by default?
-10. **File selection.** Is "download every file in the torrent" acceptable for 1.0, with per file selection deferred?
-11. **uTP and IPv6 DHT.** Both are deferred. uTP costs some peers. Is that acceptable for 1.0?
-12. **SOCKS5.** In 1.0 (milestone 14) or after?
-13. **README.md.** It still describes a learning project and the old seven step plan. Update it now to point at PLAN.md, or leave it until milestone 15?
-14. **`.horadric/`.** Ignore it in `.gitignore`, or is any of it meant to be committed?
+Already answered and removed from this list: the extra crates (approved as listed in 4.6), the license (`MIT OR Apache-2.0`), when to go public (now, in milestone 0), the README.md pointer to PLAN.md (added), and `.horadric/` (ignored).
+
+1. **New core modules.** CLAUDE.md lists seven modules in `crates/core`. This plan adds `app`, `engine`, `net` and `limits`, puts MSE and metadata exchange inside `peer`, and turns four modules into directories. Is that acceptable, and should CLAUDE.md be updated to match?
+2. **Encryption wording and default.** Do you accept `encryption = require` as the default, knowing it loses peers that have encryption off? And do you accept the honest wording in 4.1 in place of "completely encrypted"?
+3. **Strict mode.** Is `privacy = "standard"` the right default, with strict as an opt in? Strict by default would break most magnet links.
+4. **Daemon auto start.** Should `wp add` and `wp mcp` start the daemon on their own (recommended), or should the user always run `wp daemon` first?
+5. **crates.io.** GitHub release binaries only, or also publish to crates.io? The names `bencode` and `waypoint` are probably taken there, so publishing would mean renaming the packages.
+6. **Seeding default.** Seed forever, or stop at a ratio (for example 2.0) by default?
+7. **File selection.** Is "download every file in the torrent" acceptable for 1.0, with per file selection deferred?
+8. **uTP and IPv6 DHT.** Both are deferred. uTP costs some peers. Is that acceptable for 1.0?
+9. **SOCKS5.** In 1.0 (milestone 14) or after?

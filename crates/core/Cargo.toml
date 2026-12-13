@@ -1,0 +1,10 @@
+[package]
+name = "waypoint-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BitTorrent protocol layers for waypoint."
+
+[dependencies]
+bencode = { path = "../bencode" }

@@ -1,0 +1,9 @@
+[package]
+name = "bencode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hand-written bencode encoder and decoder."
+
+[dependencies]
