@@ -38,6 +38,27 @@ impl Paths {
         .ok_or_else(|| {
             format!("cannot find a home directory: set {HOME_ENV} to a directory for waypoint")
         })
+        .map(Self::normalised)
+    }
+
+    /// The same directories in one spelling, however the environment wrote
+    /// them (slashes, a trailing slash, `..`, case, symlinks): the endpoint
+    /// name, lock and token all derive from `data_dir`, so two spellings of
+    /// one home must meet the same daemon.
+    fn normalised(self) -> Self {
+        let data_dir = normalise_dir(&self.data_dir);
+        let config_dir = normalise_dir(&self.config_dir);
+        let default_download_root = match self.default_download_root.file_name() {
+            Some(name) if self.default_download_root.parent() == Some(&self.data_dir) => {
+                data_dir.join(name)
+            }
+            _ => clean_path(&self.default_download_root),
+        };
+        Self {
+            data_dir,
+            config_dir,
+            default_download_root,
+        }
     }
 
     /// `config.json`.
@@ -138,6 +159,41 @@ fn paths_from(env: impl Fn(&str) -> Option<PathBuf>) -> Option<Paths> {
     })
 }
 
+/// Creates `dir` if needed and returns its resolved path. On Windows the
+/// `\\?\` prefix `canonicalize` adds to drive paths is removed again. Falls
+/// back to the cleaned spelling when the directory cannot be created.
+pub fn normalise_dir(dir: &Path) -> PathBuf {
+    let _ = std::fs::create_dir_all(dir);
+    match std::fs::canonicalize(dir) {
+        Ok(real) => strip_verbatim(real),
+        Err(_) => clean_path(dir),
+    }
+}
+
+/// `\\?\C:\x` to `C:\x`; anything else unchanged.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+/// One spelling: platform separators, no `.`, `..` folded, no trailing slash.
+pub fn clean_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Reads `config.json` (missing file: defaults) and fills in the download root.
 pub fn load_settings(paths: &Paths) -> Result<Settings, String> {
     let file = paths.config_file();
@@ -156,6 +212,7 @@ pub fn load_settings(paths: &Paths) -> Result<Settings, String> {
     if settings.download_root.as_os_str().is_empty() {
         settings.download_root = paths.default_download_root.clone();
     }
+    settings.download_root = clean_path(&settings.download_root);
     if !settings.download_root.is_absolute() {
         return Err(format!(
             "download_root in {} must be an absolute path",
@@ -188,6 +245,41 @@ mod tests {
             PathBuf::from("/x/wp").join("downloads")
         );
         assert_eq!(p.config_file(), PathBuf::from("/x/wp").join("config.json"));
+    }
+
+    #[test]
+    fn spellings_of_one_home_meet() {
+        let base = std::env::temp_dir().join(format!("wp-spell-{}", std::process::id()));
+        let plain = base.join("home");
+        let text = plain.to_string_lossy().into_owned();
+        let mut spellings = vec![
+            plain.clone(),
+            PathBuf::from(format!("{text}/")),
+            base.join(".").join("x").join("..").join("home"),
+        ];
+        if cfg!(windows) {
+            spellings.push(PathBuf::from(text.replace('\\', "/")));
+            spellings.push(PathBuf::from(format!("{}\\", text.to_uppercase())));
+        }
+        let first = paths_from(env(&[(HOME_ENV, &text)])).unwrap().normalised();
+        assert!(!first.data_dir.to_string_lossy().starts_with(r"\\?\"));
+        assert!(first.data_dir.is_dir());
+        for s in spellings {
+            let p = paths_from(env(&[(HOME_ENV, s.to_str().unwrap())]))
+                .unwrap()
+                .normalised();
+            assert_eq!(p.endpoint(), first.endpoint(), "{s:?}");
+            assert_eq!(p.lock_file(), first.lock_file(), "{s:?}");
+            assert_eq!(p.token_file(), first.token_file(), "{s:?}");
+            assert_eq!(p.default_download_root, first.data_dir.join("downloads"));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn clean_path_folds() {
+        let p = clean_path(Path::new("/a/./b/../c/"));
+        assert_eq!(p, PathBuf::from("/a").join("c"));
     }
 
     #[cfg(windows)]

@@ -186,10 +186,23 @@ enum Show {
     Limits,
     /// Print the reply, then a note when the setting needs a daemon restart.
     SettingChanged(String),
+    /// Say that a recheck started and how to follow it.
+    RecheckStarted(String),
+}
+
+/// What `wp recheck` prints once the daemon accepted it.
+fn recheck_started(id: &str) -> String {
+    format!("recheck of {id} started; follow it with `wp status {id}`")
 }
 
 /// Settings the daemon reads only at start.
-const RESTART_KEYS: [&str; 4] = ["listen_port", "bind_address", "proxy", "transport"];
+const RESTART_KEYS: [&str; 5] = [
+    "listen_port",
+    "bind_address",
+    "bind_device",
+    "proxy",
+    "transport",
+];
 
 /// The note printed after changing a setting from [`RESTART_KEYS`].
 fn restart_note(key: &str) -> Option<String> {
@@ -276,7 +289,10 @@ fn plan(cmd: Cmd) -> Result<Plan, String> {
             }
             .into(),
         ),
-        Cmd::Recheck { id } => send(Command::Recheck(id).into()),
+        Cmd::Recheck { id } => Ok(Plan::Send(
+            Command::Recheck(id.clone()).into(),
+            Show::RecheckStarted(id),
+        )),
         Cmd::Select {
             id,
             files,
@@ -365,7 +381,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 let value = all.get(canon).cloned().unwrap_or_default();
                 println!("{}", render::json(&serde_json::json!({ canon: value })));
             } else {
-                println!("{}", s.get(canon).unwrap_or_default());
+                println!("{}", render::setting_value(&s, canon));
             }
             Ok(())
         }
@@ -379,6 +395,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else {
                 println!("{}", render::limits(&s));
             }
+            Ok(())
+        }
+        (Show::RecheckStarted(id), Ok(_)) if !json => {
+            println!("{}", recheck_started(&id));
             Ok(())
         }
         (Show::SettingChanged(key), reply @ Ok(_)) => {
@@ -600,6 +620,16 @@ mod tests {
                 .to_string()
                 .starts_with("invalid: unknown setting \"nope\"")
         );
+    }
+
+    #[test]
+    fn recheck_says_how_to_follow() {
+        let cli = Cli::try_parse_from(["wp", "recheck", "ab12"]).unwrap();
+        let Plan::Send(body, Show::RecheckStarted(id)) = plan(cli.command).unwrap() else {
+            panic!("wrong plan")
+        };
+        assert_eq!(body, RequestBody::Command(Command::Recheck("ab12".into())));
+        assert!(recheck_started(&id).contains("wp status ab12"));
     }
 
     #[test]

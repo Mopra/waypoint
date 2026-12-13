@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::model::{Encryption, Privacy, Transport};
 use super::model::{
     FileInfo, InspectReport, LoadedSource, PeerInfo, SessionStats, Settings, Snapshot,
     TorrentDetail, TorrentSource, TorrentSummary, TorrentView, TrackerInfo,
@@ -103,6 +104,31 @@ pub async fn inspect_source(source: &TorrentSource) -> Result<InspectReport, App
     Ok(InspectReport::of(&load_source(source).await?))
 }
 
+/// Why a setting does not take effect as written, when another setting
+/// overrides it: strict privacy turns DHT off and forces encryption; a proxy
+/// turns DHT, listening and uTP off. `None` when the value applies. Pure.
+pub fn overridden(s: &Settings, key: &str) -> Option<String> {
+    let strict = s.privacy == Privacy::Strict;
+    let proxy = s.proxy.is_some();
+    let because = |what: &str| -> Option<String> {
+        match (strict, proxy) {
+            (true, true) => Some(format!("{what}: strict privacy and proxy")),
+            (true, false) => Some(format!("{what}: strict privacy")),
+            (false, true) => Some(format!("{what}: proxy")),
+            (false, false) => None,
+        }
+    };
+    match key {
+        "dht" if s.dht => because("off"),
+        "encryption" if strict && s.encryption != Encryption::Require => {
+            Some("require: strict privacy".into())
+        }
+        "listen_port" if proxy => Some("not listening: proxy".into()),
+        "transport" if proxy && s.transport != Transport::Tcp => Some("tcp only: proxy".into()),
+        _ => None,
+    }
+}
+
 fn inspect(source: &LoadedSource) -> QueryReply {
     QueryReply::Inspect(Box::new(InspectReport::of(source)))
 }
@@ -191,6 +217,40 @@ mod tests {
             panic!()
         };
         assert_eq!(c.proxy.as_deref(), Some("socks5://u:***@h:1"));
+    }
+
+    #[test]
+    fn overrides_show_the_effective_state() {
+        let mut s = Settings::default();
+        for key in crate::app::model::SETTING_KEYS {
+            assert_eq!(overridden(&s, key), None, "{key}");
+        }
+        s.privacy = Privacy::Strict;
+        s.encryption = Encryption::Prefer;
+        assert_eq!(
+            overridden(&s, "dht").as_deref(),
+            Some("off: strict privacy")
+        );
+        assert_eq!(
+            overridden(&s, "encryption").as_deref(),
+            Some("require: strict privacy")
+        );
+        assert_eq!(overridden(&s, "listen_port"), None);
+        s.proxy = Some("socks5://127.0.0.1:9050".into());
+        assert_eq!(
+            overridden(&s, "dht").as_deref(),
+            Some("off: strict privacy and proxy")
+        );
+        assert_eq!(
+            overridden(&s, "listen_port").as_deref(),
+            Some("not listening: proxy")
+        );
+        assert_eq!(
+            overridden(&s, "transport").as_deref(),
+            Some("tcp only: proxy")
+        );
+        s.dht = false;
+        assert_eq!(overridden(&s, "dht"), None);
     }
 
     #[test]

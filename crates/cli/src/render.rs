@@ -3,6 +3,8 @@
 //! Every string from the swarm already arrives cleaned (`SwarmText`), so
 //! nothing here can print terminal escapes from strangers.
 
+use std::path::Path;
+
 use serde::Serialize;
 
 use waypoint_core::app::commands::CommandOutcome;
@@ -10,7 +12,7 @@ use waypoint_core::app::model::{
     FileInfo, FilePriority, InspectReport, PeerInfo, SessionStats, Settings, TorrentDetail,
     TorrentSummary, TrackerInfo,
 };
-use waypoint_core::app::queries::QueryReply;
+use waypoint_core::app::queries::{self, QueryReply};
 use waypoint_core::app::{AppError, ReplyBody};
 
 /// Hex characters of an id shown in tables.
@@ -79,9 +81,33 @@ pub fn limits(s: &Settings) -> String {
 pub fn settings(s: &Settings) -> String {
     s.entries()
         .into_iter()
-        .map(|(k, v)| format!("{k} = {v}"))
+        .map(|(k, _)| format!("{k} = {}", setting_value(s, k)))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One setting as text, with the effective state when another setting
+/// overrides it, for example `true (off: strict privacy)`.
+pub fn setting_value(s: &Settings, key: &str) -> String {
+    let value = if key == "download_root" {
+        display_path(&s.download_root)
+    } else {
+        s.get(key).unwrap_or_default()
+    };
+    match queries::overridden(s, key) {
+        Some(why) => format!("{value} ({why})"),
+        None => value,
+    }
+}
+
+/// A path for people: one kind of separator, the platform's.
+pub fn display_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
 }
 
 fn torrents(list: &[TorrentSummary]) -> String {
@@ -139,7 +165,7 @@ fn detail(d: &TorrentDetail) -> String {
         ),
         ("peers", s.peers.to_string()),
         ("eta", s.eta_secs.map_or_else(|| "-".into(), duration)),
-        ("save path", d.save_path.display().to_string()),
+        ("save path", display_path(&d.save_path)),
         ("private", yes_no(d.private)),
     ];
     if let Some(c) = &d.comment_from_torrent {
@@ -481,6 +507,32 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(limits(&s), "down: 50 KiB/s\nup:   unlimited");
+    }
+
+    #[test]
+    fn settings_text_shows_overrides_and_clean_paths() {
+        use waypoint_core::app::model::{Encryption, Privacy};
+        let s = Settings {
+            privacy: Privacy::Strict,
+            encryption: Encryption::Prefer,
+            download_root: "/dl/sub".into(),
+            ..Settings::default()
+        };
+        let out = settings(&s);
+        assert!(out.contains("dht = true (off: strict privacy)"), "{out}");
+        assert!(
+            out.contains("encryption = prefer (require: strict privacy)"),
+            "{out}"
+        );
+        assert_eq!(setting_value(&s, "listen_port"), "6881");
+        if cfg!(windows) {
+            assert_eq!(
+                display_path(Path::new(r"C:/a/home\downloads")),
+                r"C:\a\home\downloads"
+            );
+        } else {
+            assert_eq!(display_path(Path::new("/a/home")), "/a/home");
+        }
     }
 
     #[test]

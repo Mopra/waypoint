@@ -171,6 +171,15 @@ fn add_list_pause_resume_stop() {
     assert!(home.ok(&["files", &id]).contains("e2e.bin"));
     assert!(home.ok(&["trackers", &id]).contains("tracker.example"));
     assert!(home.ok(&["status"]).contains("torrents:"));
+    let recheck = home.ok(&["recheck", &id[..8]]);
+    assert!(
+        recheck.contains("started") && recheck.contains(&format!("wp status {}", &id[..8])),
+        "{recheck}"
+    );
+    assert_eq!(
+        home.json(&["recheck", &id])["error"],
+        serde_json::Value::Null
+    );
     home.ok(&["resume", "all"]);
     assert_eq!(home.json(&["list"])["torrents"][0]["state"], "downloading");
 
@@ -689,6 +698,23 @@ fn config_and_limit_output() {
         }
     }
 
+    // The effective state, when another setting overrides one.
+    home.ok(&["config", "set", "privacy", "strict"]);
+    let all = home.ok(&["config", "get"]);
+    assert!(all.contains("dht = false"), "{all}");
+    home.ok(&["config", "set", "dht", "true"]);
+    assert_eq!(
+        home.ok(&["config", "get", "dht"]).trim(),
+        "true (off: strict privacy)"
+    );
+    assert_eq!(home.json(&["config", "get", "dht"])["dht"], true);
+    home.ok(&["config", "set", "dht", "false"]);
+    home.ok(&["config", "set", "privacy", "standard"]);
+    assert_eq!(home.ok(&["config", "get", "dht"]).trim(), "false");
+    let root = home.ok(&["config", "get", "download_root"]);
+    let other = if cfg!(windows) { '/' } else { '\\' };
+    assert!(!root.contains(other), "{root}");
+
     // `wp limit` alone shows the limits.
     home.ok(&["limit", "--down", "50"]);
     let text = home.ok(&["limit"]);
@@ -699,4 +725,54 @@ fn config_and_limit_output() {
     let v = home.json(&["limit"]);
     assert_eq!(v["down_limit_kib"], 50);
     assert_eq!(v["up_limit_kib"], 0);
+}
+
+/// However WAYPOINT_HOME is spelled (separators, a trailing slash, `..`,
+/// case on Windows), every spelling meets the same daemon.
+#[test]
+fn spellings_of_home_meet_one_daemon() {
+    let home = Home::new("spell", r#""auto_start": false"#);
+    let _daemon = home.spawn_daemon();
+    wait_until(Duration::from_secs(15), || {
+        home.wp(&["list"]).status.success()
+    });
+    let text = home.0.to_string_lossy().into_owned();
+    let parent = home.0.parent().unwrap();
+    let name = home.0.file_name().unwrap().to_string_lossy().into_owned();
+    let mut spellings = vec![
+        format!("{text}/"),
+        parent
+            .join("x")
+            .join("..")
+            .join(&name)
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if cfg!(windows) {
+        spellings.push(text.replace('\\', "/"));
+        spellings.push(format!("{}\\", text.replace('\\', "/").to_uppercase()));
+    }
+    for spelling in spellings {
+        let run = |args: &[&str]| {
+            Command::new(WP)
+                .env("WAYPOINT_HOME", &spelling)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let out = run(&["list"]);
+        assert!(
+            out.status.success(),
+            "{spelling}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "no torrents");
+        let again = run(&["daemon"]);
+        assert!(!again.status.success());
+        assert!(
+            String::from_utf8_lossy(&again.stderr).contains("already running"),
+            "{spelling}"
+        );
+    }
 }

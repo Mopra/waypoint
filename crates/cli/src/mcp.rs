@@ -33,25 +33,43 @@ macro_rules! untrusted {
     };
 }
 
-/// The server's instructions to the AI client.
-const INSTRUCTIONS: &str = concat!(
+/// Instructions for every tool set.
+const INSTRUCTIONS_COMMON: &str = concat!(
     "waypoint is a BitTorrent client running on this computer. ",
-    "Read tools: list_torrents, get_torrent, list_peers, list_files, list_trackers, ",
-    "get_stats, get_settings, inspect_torrent. ",
-    "Write tools: add_torrent, pause_torrent, resume_torrent, remove_torrent, set_limits, ",
-    "set_file_priority, recheck_torrent. ",
     "A torrent is named by its id, the 40 character hex info hash; a unique prefix works too. ",
-    "To choose files before any data arrives: add_torrent with paused true, list_files, ",
-    "set_file_priority, then resume_torrent. ",
-    "Safety: only add torrents the user asked for and has the right to download. ",
-    "add_torrent takes a magnet link or an absolute path to a local .torrent file; it never ",
-    "fetches URLs. A subdirectory must be relative to the download root. ",
-    "Deleting downloaded data is off for agents unless the user allowed it; when refused, ",
-    "ask the user to run `wp remove <id> --delete-data`. ",
-    "Security settings (download root, encryption, privacy, bind address, proxy) can only be ",
-    "changed by the user with `wp config set`.",
+    "inspect_torrent takes a magnet link or an absolute path to a local .torrent file; it ",
+    "never fetches URLs. ",
+    "Security settings (download root, encryption, privacy, bind address, proxy, transport) ",
+    "can only be changed by the user with `wp config set`.",
     untrusted!()
 );
+
+/// Added when the write tools are registered.
+const INSTRUCTIONS_WRITE: &str = concat!(
+    " To choose files before any data arrives: add_torrent with paused true, list_files, ",
+    "set_file_priority, then resume_torrent. ",
+    "Only add torrents the user asked for and has the right to download. ",
+    "add_torrent takes a magnet link or an absolute path to a local .torrent file. ",
+    "A subdirectory must be relative to the download root. ",
+    "Deleting downloaded data is off for agents unless the user allowed it; when refused, ",
+    "ask the user to run `wp remove <id> --delete-data`."
+);
+
+/// Added in read only mode.
+const INSTRUCTIONS_READ_ONLY: &str = " This server is read only: it can look, not change \
+     anything. To add, pause, select files or remove, ask the user to use the wp CLI.";
+
+/// The instructions for the tools this server registered: it never names
+/// a tool the client cannot call.
+fn instructions(tools: &[String], writes: bool) -> String {
+    let mut out = format!("Tools: {}. {INSTRUCTIONS_COMMON}", tools.join(", "));
+    out.push_str(if writes {
+        INSTRUCTIONS_WRITE
+    } else {
+        INSTRUCTIONS_READ_ONLY
+    });
+    out
+}
 
 /// Runs the MCP server on stdio until the client closes it.
 pub async fn run(read_only: bool) -> Result<(), String> {
@@ -91,6 +109,18 @@ impl Server {
             backend: Arc::new(backend),
             tool_router,
         }
+    }
+
+    /// The instructions for this server's tool set.
+    fn instructions(&self) -> String {
+        let tools: Vec<String> = self
+            .tool_router
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        let writes = self.tool_router.has_route("add_torrent");
+        instructions(&tools, writes)
     }
 
     /// Sends one request from MCP. The reply body as JSON text, or the
@@ -474,7 +504,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("waypoint", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.instructions())
     }
 }
 
@@ -779,6 +809,24 @@ mod tests {
         let only_cli: BTreeSet<&str> = cli.difference(&mcp).copied().collect();
         assert_eq!(only_cli, BTreeSet::from(["SetConfig", "Shutdown"]));
         assert!(mcp.is_subset(&cli));
+    }
+
+    #[test]
+    fn read_only_instructions_name_only_read_tools() {
+        let ro = recorder(true).get_info().instructions.unwrap();
+        for name in COMMAND_TOOLS {
+            assert!(!ro.contains(name), "{name} in {ro}");
+        }
+        assert!(!ro.contains("paused"), "{ro}");
+        assert!(ro.contains("read only"), "{ro}");
+        for name in QUERY_TOOLS {
+            assert!(ro.contains(name), "{name}");
+        }
+        let rw = recorder(false).get_info().instructions.unwrap();
+        for name in QUERY_TOOLS.iter().chain(COMMAND_TOOLS.iter()) {
+            assert!(rw.contains(name), "{name}");
+        }
+        assert!(rw.contains("paused") && !rw.contains("read only"));
     }
 
     #[test]
