@@ -387,6 +387,7 @@ fn stub_torrent(source: &LoadedSource, save_path: PathBuf, paused: bool) -> Stub
                     size: f.length,
                     have: 0,
                     progress: 0.0,
+                    priority: FilePriority::Normal,
                 })
                 .collect();
             (
