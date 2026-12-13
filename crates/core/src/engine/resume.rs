@@ -227,6 +227,8 @@ mod tests {
             paused: true,
             subdir: Some("a".into()),
             file_priorities: vec![crate::storage::FilePriority::High],
+            save_path: Some("/x".into()),
+            owned_files: vec![0],
         };
         save_resume(&dir, &rd).await.unwrap();
         let all = load_all(&dir).await;

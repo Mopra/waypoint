@@ -291,27 +291,49 @@ impl Packet {
     /// Append the encoded packet to `out`. A selective ACK mask is cut to a
     /// multiple of 4 bytes of at most 252 bytes; an empty one is left out.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        let h = &self.header;
-        let sack = self.sack.as_deref().map(|s| {
-            let len = s.len().min(252) / 4 * 4;
-            s.get(..len).unwrap_or(&[])
-        });
-        let sack = sack.filter(|s| !s.is_empty());
-        out.push((h.packet_type.code() << 4) | VERSION);
-        out.push(if sack.is_some() { 1 } else { 0 });
-        out.extend_from_slice(&h.connection_id.to_be_bytes());
-        out.extend_from_slice(&h.timestamp_us.to_be_bytes());
-        out.extend_from_slice(&h.timestamp_diff_us.to_be_bytes());
-        out.extend_from_slice(&h.wnd_size.to_be_bytes());
-        out.extend_from_slice(&h.seq_nr.to_be_bytes());
-        out.extend_from_slice(&h.ack_nr.to_be_bytes());
-        if let Some(s) = sack {
-            out.push(0);
-            out.push(u8::try_from(s.len()).unwrap_or(252));
-            out.extend_from_slice(s);
-        }
-        out.extend_from_slice(&self.payload);
+        encode_parts(&self.header, self.sack.as_deref(), &self.payload, out);
     }
+}
+
+/// Moves up to `dst.len()` bytes from the front of `src` into `dst` with slice
+/// copies; returns how many.
+fn take_front(src: &mut VecDeque<u8>, dst: &mut [u8]) -> usize {
+    let n = dst.len().min(src.len());
+    let (a, b) = src.as_slices();
+    let from_a = n.min(a.len());
+    if let (Some(d), Some(s)) = (dst.get_mut(..from_a), a.get(..from_a)) {
+        d.copy_from_slice(s);
+    }
+    let from_b = n - from_a;
+    if let (Some(d), Some(s)) = (dst.get_mut(from_a..n), b.get(..from_b)) {
+        d.copy_from_slice(s);
+    }
+    src.drain(..n);
+    n
+}
+
+/// Encodes a packet from its parts, so a payload need not be copied into a
+/// [`Packet`] first. See [`Packet::encode_into`].
+fn encode_parts(h: &Header, sack: Option<&[u8]>, payload: &[u8], out: &mut Vec<u8>) {
+    let sack = sack.map(|s| {
+        let len = s.len().min(252) / 4 * 4;
+        s.get(..len).unwrap_or(&[])
+    });
+    let sack = sack.filter(|s| !s.is_empty());
+    out.push((h.packet_type.code() << 4) | VERSION);
+    out.push(if sack.is_some() { 1 } else { 0 });
+    out.extend_from_slice(&h.connection_id.to_be_bytes());
+    out.extend_from_slice(&h.timestamp_us.to_be_bytes());
+    out.extend_from_slice(&h.timestamp_diff_us.to_be_bytes());
+    out.extend_from_slice(&h.wnd_size.to_be_bytes());
+    out.extend_from_slice(&h.seq_nr.to_be_bytes());
+    out.extend_from_slice(&h.ack_nr.to_be_bytes());
+    if let Some(s) = sack {
+        out.push(0);
+        out.push(u8::try_from(s.len()).unwrap_or(252));
+        out.extend_from_slice(s);
+    }
+    out.extend_from_slice(payload);
 }
 
 /// A RESET answering `packet`, for a packet that matches no connection.
@@ -449,6 +471,9 @@ pub struct Connection {
     dup_acks: u32,
     fast_resend_seq: u16,
     recovery_seq: Option<u16>,
+    /// Some outstanding packet may need a resend: only then is the
+    /// outstanding queue scanned in `poll_transmit`.
+    resend_hint: bool,
     // timing
     rtt_us: u64,
     rtt_var_us: u64,
@@ -490,6 +515,7 @@ impl Connection {
             dup_acks: 0,
             fast_resend_seq: seq_nr,
             recovery_seq: None,
+            resend_hint: false,
             rtt_us: 0,
             rtt_var_us: 0,
             have_rtt: false,
@@ -616,17 +642,14 @@ impl Connection {
     /// Queue bytes for sending; returns how many were taken.
     pub fn write(&mut self, data: &[u8]) -> usize {
         let n = self.send_capacity().min(data.len());
-        self.send_buf.extend(data.iter().take(n));
+        self.send_buf.extend(data.get(..n).unwrap_or_default());
         n
     }
 
     /// Read received bytes in order; returns how many were copied.
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
         let before = self.advertised_window();
-        let n = buf.len().min(self.recv_buf.len());
-        for (dst, src) in buf.iter_mut().zip(self.recv_buf.drain(..n)) {
-            *dst = src;
-        }
+        let n = take_front(&mut self.recv_buf, buf);
         let after = self.advertised_window();
         if before < RECV_WINDOW / 2 && after >= RECV_WINDOW / 2 && self.state == State::Connected {
             // Window update so a stalled sender resumes.
@@ -805,6 +828,7 @@ impl Connection {
             return;
         }
         op.need_send = true;
+        self.resend_hint = true;
         let seq = op.seq;
         if op.in_flight {
             op.in_flight = false;
@@ -954,17 +978,14 @@ impl Connection {
     }
 
     fn send_outstanding(&mut self, idx: usize, now_us: u64) -> Option<Vec<u8>> {
-        let (seq, packet_type, payload) = {
+        let (seq, packet_type) = {
             let op = self.outstanding.get(idx)?;
-            (op.seq, op.packet_type, op.payload.clone())
+            (op.seq, op.packet_type)
         };
         let header = self.header(packet_type, seq, now_us);
-        let bytes = Packet {
-            header,
-            sack: None,
-            payload,
-        }
-        .encode();
+        let op = self.outstanding.get(idx)?;
+        let mut bytes = Vec::with_capacity(HEADER_LEN + op.payload.len());
+        encode_parts(&header, None, &op.payload, &mut bytes);
         let op = self.outstanding.get_mut(idx)?;
         op.transmissions += 1;
         op.sent_us = now_us;
@@ -1022,14 +1043,19 @@ impl Connection {
             State::Connected | State::Closed => {}
         }
         // Retransmissions first.
-        if let Some(idx) = self
-            .outstanding
-            .iter()
-            .position(|o| o.need_send && !o.acked)
-        {
-            let len = self.outstanding.get(idx).map_or(0, |o| o.payload.len());
-            if self.fits(len) {
-                return self.send_outstanding(idx, now_us);
+        if self.resend_hint {
+            match self
+                .outstanding
+                .iter()
+                .position(|o| o.need_send && !o.acked)
+            {
+                Some(idx) => {
+                    let len = self.outstanding.get(idx).map_or(0, |o| o.payload.len());
+                    if self.fits(len) {
+                        return self.send_outstanding(idx, now_us);
+                    }
+                }
+                None => self.resend_hint = false,
             }
         }
         if self.state == State::Connected {
@@ -1037,7 +1063,8 @@ impl Connection {
             if !self.send_buf.is_empty() && self.outstanding.len() < OUTSTANDING_MAX {
                 let len = self.send_buf.len().min(PAYLOAD_MAX);
                 if self.fits(len) {
-                    let payload: Vec<u8> = self.send_buf.drain(..len).collect();
+                    let mut payload = vec![0u8; len];
+                    take_front(&mut self.send_buf, &mut payload);
                     self.push_outstanding(PacketType::Data, payload);
                     let idx = self.outstanding.len() - 1;
                     return self.send_outstanding(idx, now_us);
@@ -1111,6 +1138,7 @@ impl Connection {
                     op.need_send = true;
                 }
             }
+            self.resend_hint = true;
             self.fast_resend_seq = self.seq_nr;
             self.recovery_seq = Some(self.seq_nr);
             self.dup_acks = 0;

@@ -551,9 +551,15 @@ impl Session {
         for stored in resume::load_all(&self.shared.data_dir).await {
             let resume = stored.resume;
             let subdir = resume.as_ref().and_then(|r| r.subdir.clone());
-            let save_path = match &subdir {
-                Some(s) => root.join(s),
-                None => root.clone(),
+            // The saved absolute path wins, so a changed download root does
+            // not move torrents that already have data.
+            let save_path = match (
+                resume.as_ref().and_then(|r| r.save_path.as_deref()),
+                &subdir,
+            ) {
+                (Some(p), _) => PathBuf::from(p),
+                (None, Some(s)) => root.join(s),
+                (None, None) => root.clone(),
             };
             let paused = resume.as_ref().is_some_and(|r| r.paused);
             let (meta, magnet) = match stored.source {

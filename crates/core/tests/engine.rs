@@ -238,8 +238,14 @@ async fn two_engines_prefer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prefer_seeder_accepts_a_plaintext_peer() {
-    let built = multi("plainpeer", 8, &[200_000], 32 * 1024);
+    let built = multi("plainpeer", 8, &[400_000], 32 * 1024);
     let (a, id) = seeder("plainpeer", &built, Encryption::Prefer).await;
+    // Slow enough that the connection shows in a snapshot before both are seeds.
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(128),
+    ]))
+    .await
+    .unwrap();
     let dir = temp("plainpeer-b");
     let e = start_opts(
         &dir,

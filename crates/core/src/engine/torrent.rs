@@ -24,7 +24,7 @@ use crate::id::{InfoHash, PeerId};
 use crate::limits::{self, BLOCK_SIZE};
 use crate::magnet::Magnet;
 use crate::metainfo::{self, Metainfo};
-use crate::peer::choke::{ChokePeer, Choker};
+use crate::peer::choke::{ChokePeer, Choker, REGULAR_SLOTS};
 use crate::peer::conn::{
     self, CloseReason, ConnCtx, ConnStats, Established, Ours, PeerCmd, PeerEvent, ServeState,
     Transport,
@@ -35,7 +35,7 @@ use crate::peer::ext::{
 };
 use crate::peer::{BlockRef, Message, max_message_len};
 use crate::pieces::{Bitfield, PeerKey, Picker, PiecePriority};
-use crate::storage::disk::{Storage, verify_all};
+use crate::storage::disk::{Storage, StorageParams, verify_all};
 use crate::storage::{self, FilePriority, Layout, ResumeData};
 use crate::tracker::{self, AnnounceRequest, AnnounceResponse, Event, TrackerKind};
 
@@ -340,9 +340,31 @@ struct Opened {
     check: Option<Bitfield>,
 }
 
+/// The download root a torrent was added under: its save path without the
+/// chosen subdirectory. Storage refuses to touch anything outside it.
+fn download_root_of(save_path: &std::path::Path, subdir: Option<&str>) -> PathBuf {
+    let mut root = save_path.to_path_buf();
+    if let Some(sub) = subdir {
+        for _ in std::path::Path::new(sub).components() {
+            if !root.pop() {
+                return save_path.to_path_buf();
+            }
+        }
+        if root.join(sub) != save_path {
+            return save_path.to_path_buf();
+        }
+    }
+    root
+}
+
 /// Opens storage and decides from resume data what must be hashed. Blocking.
+///
+/// With resume data whose file sizes and times all match, the saved bitfield
+/// is trusted as is. Otherwise every piece not marked verified is hashed, and
+/// so is every verified piece of a file whose size or time changed.
 fn open_storage(
     save_path: &std::path::Path,
+    subdir: Option<&str>,
     meta: &Metainfo,
     priorities: &[FilePriority],
     resume: Option<&ResumeData>,
@@ -360,25 +382,44 @@ fn open_storage(
         .files()
         .iter()
         .any(|(p, _)| std::fs::symlink_metadata(root.join(p)).is_ok())
-        || std::fs::symlink_metadata(root.join(storage::PARTS_FILE_NAME)).is_ok();
-    let storage = Arc::new(Storage::open_with_priorities(&root, layout, priorities)?);
+        || std::fs::symlink_metadata(root.join(storage::parts_file_name(&meta.info_hash))).is_ok();
+    let params = StorageParams {
+        download_root: download_root_of(save_path, subdir),
+        torrent_root: root,
+        info_hash: meta.info_hash,
+        priorities: priorities.to_vec(),
+        owned_files: resume.map(|r| r.owned_files.clone()).unwrap_or_default(),
+    };
+    let storage = Arc::new(Storage::open(params, layout)?);
     let count = meta.info.piece_count();
     let saved = resume.and_then(|r| {
         (r.piece_count == count)
             .then(|| Bitfield::from_bytes(&r.bitfield, count).ok())
             .flatten()
     });
+    let stats = storage.file_stats()?;
     let (have, check) = match (saved, resume) {
         _ if !any_existed => (Bitfield::new(count), None),
-        (Some(bf), Some(r)) if storage.file_stats()? == r.files => (bf, None),
-        (Some(bf), Some(_)) => {
-            let mut missing = Bitfield::new(count);
-            for i in 0..count {
-                if !bf.has(i) {
-                    missing.set(i);
+        (Some(bf), Some(r)) if stats == r.files => (bf, None),
+        (Some(mut bf), Some(r)) => {
+            let layout = storage.layout();
+            for (i, now) in stats.iter().enumerate() {
+                if r.files.get(i) == Some(now) {
+                    continue;
+                }
+                if let Some((first, last)) = layout.file_pieces(i) {
+                    for p in first..=last {
+                        bf.unset(p);
+                    }
                 }
             }
-            (bf, Some(missing))
+            let mut check = Bitfield::new(count);
+            for i in 0..count {
+                if !bf.has(i) {
+                    check.set(i);
+                }
+            }
+            (bf, Some(check))
         }
         _ => (Bitfield::new(count), Some(Bitfield::full(count))),
     };
@@ -565,14 +606,17 @@ impl Torrent {
         self.comment = meta.comment.clone();
         self.name = meta.info.name.clone();
         let meta = Arc::new(meta);
-        let (m, sp, pr, rd) = (
+        let (m, sp, sub, pr, rd) = (
             Arc::clone(&meta),
             self.save_path.clone(),
+            self.subdir.clone(),
             priorities.clone(),
             self.resume.clone(),
         );
-        let opened =
-            tokio::task::spawn_blocking(move || open_storage(&sp, &m, &pr, rd.as_ref())).await;
+        let opened = tokio::task::spawn_blocking(move || {
+            open_storage(&sp, sub.as_deref(), &m, &pr, rd.as_ref())
+        })
+        .await;
         let opened = match opened {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
@@ -766,17 +810,7 @@ impl Torrent {
                     if let Some(r) = self.resume.as_mut() {
                         r.file_priorities = prios;
                     } else {
-                        self.resume = Some(ResumeData {
-                            info_hash: self.ih,
-                            bitfield: Vec::new(),
-                            piece_count: 0,
-                            files: Vec::new(),
-                            uploaded: 0,
-                            downloaded: 0,
-                            paused: false,
-                            subdir: self.subdir.clone(),
-                            file_priorities: prios,
-                        });
+                        self.resume = Some(self.resume_data(Vec::new(), 0, Vec::new(), prios));
                     }
                     self.attach_metadata(meta).await;
                     self.paused = true;
@@ -1189,6 +1223,12 @@ impl Torrent {
                     p.peer_interested = true;
                 }
                 self.rechoke = true;
+                // A free upload slot goes to a new interested peer at once,
+                // rather than at the next choker round.
+                let unchoked = self.peers.values().filter(|p| !p.am_choking).count();
+                if unchoked <= REGULAR_SLOTS && self.active() && self.ready.is_some() {
+                    self.run_choker(now);
+                }
             }
             PeerEvent::NotInterested => {
                 if let Some(p) = self.peers.get_mut(&key) {
@@ -2234,6 +2274,33 @@ impl Torrent {
             + self.peers.values().map(|p| p.stats.totals().1).sum::<u64>()
     }
 
+    /// Resume data for the current counters, flags and save path.
+    fn resume_data(
+        &self,
+        bitfield: Vec<u8>,
+        piece_count: u32,
+        files: Vec<(u64, i64)>,
+        file_priorities: Vec<FilePriority>,
+    ) -> ResumeData {
+        ResumeData {
+            info_hash: self.ih,
+            bitfield,
+            piece_count,
+            files,
+            uploaded: self.uploaded_now(),
+            downloaded: self.downloaded_base + self.downloaded,
+            paused: self.paused,
+            subdir: self.subdir.clone(),
+            file_priorities,
+            save_path: Some(self.save_path.to_string_lossy().into_owned()),
+            owned_files: self
+                .ready
+                .as_ref()
+                .and_then(|r| r.storage.owned_files().ok())
+                .unwrap_or_default(),
+        }
+    }
+
     async fn save_resume_if_due(&mut self, now: u64) {
         if self.resume_dirty
             && now.saturating_sub(self.last_resume_ms) >= tick_ms(limits::RESUME_SAVE_INTERVAL)
@@ -2249,17 +2316,13 @@ impl Torrent {
         }
         self.resume_dirty = false;
         if let Some((meta, prios)) = &self.deferred {
-            let data = ResumeData {
-                info_hash: self.ih,
-                bitfield: Bitfield::new(meta.info.piece_count()).as_bytes().to_vec(),
-                piece_count: meta.info.piece_count(),
-                files: Vec::new(),
-                uploaded: self.uploaded_base,
-                downloaded: self.downloaded_base,
-                paused: self.paused,
-                subdir: self.subdir.clone(),
-                file_priorities: prios.clone(),
-            };
+            let count = meta.info.piece_count();
+            let data = self.resume_data(
+                Bitfield::new(count).as_bytes().to_vec(),
+                count,
+                Vec::new(),
+                prios.clone(),
+            );
             if let Err(e) = resume::save_resume(&self.shared.data_dir, &data).await {
                 eprintln!("waypoint: saving resume data for {}: {e}", self.ih);
             }
@@ -2279,17 +2342,12 @@ impl Torrent {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        let data = ResumeData {
-            info_hash: self.ih,
-            bitfield: r.picker.have().as_bytes().to_vec(),
-            piece_count: r.meta.info.piece_count(),
-            files,
-            uploaded: self.uploaded_now(),
-            downloaded: self.downloaded_base + self.downloaded,
-            paused: self.paused,
-            subdir: self.subdir.clone(),
-            file_priorities: r.priorities.clone(),
-        };
+        let (bitfield, count, prios) = (
+            r.picker.have().as_bytes().to_vec(),
+            r.meta.info.piece_count(),
+            r.priorities.clone(),
+        );
+        let data = self.resume_data(bitfield, count, files, prios);
         if let Err(e) = resume::save_resume(&self.shared.data_dir, &data).await {
             eprintln!("waypoint: saving resume data for {}: {e}", self.ih);
             self.resume_dirty = true;
