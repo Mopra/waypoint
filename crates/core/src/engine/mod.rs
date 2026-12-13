@@ -312,6 +312,8 @@ pub(crate) struct Shared {
     pub(crate) limits: Arc<RateLimits>,
     pub(crate) peers_total: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
+    /// File paths in use, by torrent (see [`Shared::claim_paths`]).
+    claims: Mutex<HashMap<String, InfoHash>>,
     pub(crate) piece_mem: AtomicUsize,
     pub(crate) utp: Option<UtpSocket>,
     pub(crate) tracker_key: u32,
@@ -396,6 +398,31 @@ impl Shared {
         })
     }
 
+    /// Claims the absolute paths of a torrent's files. Fails, naming the
+    /// other torrent, when one of them already belongs to another torrent in
+    /// this session (two torrents must never write the same file).
+    pub(crate) fn claim_paths(&self, ih: InfoHash, paths: &[PathBuf]) -> Result<(), InfoHash> {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<String> = paths.iter().map(|p| path_key(p)).collect();
+        for k in &keys {
+            if let Some(other) = claims.get(k).filter(|o| **o != ih) {
+                return Err(*other);
+            }
+        }
+        for k in keys {
+            claims.insert(k, ih);
+        }
+        Ok(())
+    }
+
+    /// Gives back every path claimed by `ih`.
+    pub(crate) fn release_paths(&self, ih: &InfoHash) {
+        self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, o| o != ih);
+    }
+
     pub(crate) fn record_failure(&self, cause: &'static str) {
         *self
             .failures
@@ -449,7 +476,9 @@ impl Shared {
         let s = self.settings();
         let cfg = DhtConfig {
             port: 0,
-            bind: s.bind_address,
+            // The address everything else was bound with at start, not a
+            // later setting: one interface for every socket until restart.
+            bind: self.net.bind_address,
             bootstrap: s.dht_bootstrap.clone(),
             state: resume::load_dht(&self.data_dir).await,
             ipv6: true,
@@ -471,6 +500,17 @@ impl Shared {
             let _ = resume::save_dht(&self.data_dir, h.save_state().await).await;
             h.shutdown().await;
         }
+    }
+}
+
+/// A path as compared for claims: case folded where the file system usually
+/// ignores case (Windows, macOS).
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
     }
 }
 
@@ -570,6 +610,7 @@ impl Session {
             )),
             peers_total: AtomicUsize::new(0),
             per_ip: Mutex::new(HashMap::new()),
+            claims: Mutex::new(HashMap::new()),
             piece_mem: AtomicUsize::new(0),
             utp: utp.clone(),
             tracker_key: u32::from_le_bytes(key),
@@ -764,11 +805,14 @@ impl Session {
             }
             EngineCommand::Remove { id, delete_data } => {
                 let i = self.find(id).ok_or(EngineError::NotFound(id))?;
-                self.ask(i, |reply| TorrentCmd::Remove { delete_data, reply })
+                let deleted = self
+                    .ask(i, |reply| TorrentCmd::Remove { delete_data, reply })
                     .await?;
+                // The torrent is gone either way; a failed delete is still reported.
                 let t = self.torrents.remove(i);
                 self.shared.unregister(&t.ih);
                 let _ = t.join.await;
+                deleted.map_err(EngineError::Failed)?;
             }
             EngineCommand::Recheck(id) => {
                 let i = self.find(id).ok_or(EngineError::NotFound(id))?;

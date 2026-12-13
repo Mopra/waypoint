@@ -781,3 +781,111 @@ async fn resume_clears_an_error_and_retries() {
     assert!(torrent_files(&built, "blocked", &b.root())[0].0.exists());
     shutdown(b).await;
 }
+
+/// A tiny HTTP tracker on loopback: records each announce's `event` and
+/// `port`, answers with no peers.
+async fn http_tracker() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, u16)>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/announce", l.local_addr().unwrap());
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut got = 0;
+                while !buf[..got].windows(4).any(|w| w == b"\r\n\r\n") && got < buf.len() {
+                    match s.read(&mut buf[got..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got += n,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..got]).into_owned();
+                let query = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let param = |k: &str| {
+                    query
+                        .split(['?', '&'])
+                        .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let port = param("port").parse().unwrap_or(0);
+                seen.lock().unwrap().push((param("event"), port));
+                let body = b"d8:intervali1800e5:peers0:e";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            });
+        }
+    });
+    (url, log)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tracker_hears_started_completed_and_stopped() {
+    let (url, log) = http_tracker().await;
+    let mut rng = Rng::new(19);
+    let built = TorrentBuilder::new("announced")
+        .piece_length(16 * 1024)
+        .file(&["a.bin"], rng.bytes(120_000))
+        .file(&["b.bin"], rng.bytes(3_000))
+        .announce(&url)
+        .build();
+    let (a, id) = seeder("announced", &built, Encryption::Require).await;
+    let b = node("announced-b", Encryption::Require).await;
+    add(&b, &built, false).await;
+    let b_port = b.addr().port();
+    connect(&b, id, &a).await;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    let has = |event: &str| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|(e, p)| e == event && *p == b_port)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(has("started") && has("completed")) {
+        assert!(Instant::now() < deadline, "{:?}", log.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tracker = &b.view(id).trackers[0];
+    assert_eq!(tracker.status, "ok");
+    shutdown(b).await;
+    assert!(has("stopped"), "{:?}", log.lock().unwrap());
+    shutdown(a).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_torrents_never_share_files() {
+    // Same name and paths, other content: another info hash, the same files.
+    let first = multi("shared", 23, &[40_000, 10_000], 16 * 1024);
+    let second = multi("shared", 24, &[40_000, 10_000], 16 * 1024);
+    assert_ne!(first.info_hash, second.info_hash);
+    let b = node("shared", Encryption::Require).await;
+    let one = add(&b, &first, false).await;
+    let two = add(&b, &second, false).await;
+    assert_eq!(state(&b.e.snapshot(), one), Some(TorrentState::Downloading));
+    assert_eq!(state(&b.e.snapshot(), two), Some(TorrentState::Error));
+    let err = b.view(two).detail.error.unwrap();
+    assert!(err.as_str().contains("overlap"), "{err}");
+    // Once the first is gone, the second may have the place.
+    b.e.send(EngineCommand::Remove {
+        id: one,
+        delete_data: true,
+    })
+    .await
+    .unwrap();
+    b.e.send(EngineCommand::Resume(Selection::One(two)))
+        .await
+        .unwrap();
+    assert_eq!(state(&b.e.snapshot(), two), Some(TorrentState::Downloading));
+    shutdown(b).await;
+}

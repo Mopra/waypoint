@@ -165,7 +165,8 @@ pub(crate) enum TorrentCmd {
     Inbound(Box<Established>, PeerSlot),
     Remove {
         delete_data: bool,
-        reply: oneshot::Sender<()>,
+        /// `Err` names the files that could not be deleted.
+        reply: oneshot::Sender<Result<(), String>>,
     },
     Shutdown(oneshot::Sender<()>),
 }
@@ -194,10 +195,14 @@ pub(crate) enum Internal {
         slot: PeerSlot,
     },
     Tracker {
+        round: u64,
         url: String,
         result: Result<AnnounceResponse, String>,
     },
-    AnnounceDone,
+    AnnounceDone {
+        round: u64,
+        event: Event,
+    },
     DhtPeers(Vec<SocketAddr>),
     DhtDone,
 }
@@ -339,6 +344,9 @@ pub(crate) struct Torrent {
     meta_solo: Option<PeerKey>,
     trackers: Vec<TrackerState>,
     announcing: bool,
+    /// Counts announce rounds; results of an older round (from before a
+    /// pause or resume) are ignored.
+    announce_round: u64,
     next_announce_ms: u64,
     started_sent: bool,
     completed_pending: bool,
@@ -483,7 +491,28 @@ fn open_storage(
     })
 }
 
+impl Drop for Torrent {
+    fn drop(&mut self) {
+        self.shared.release_paths(&self.ih);
+    }
+}
+
 impl Torrent {
+    /// Claims the absolute paths of the torrent's files for this torrent.
+    fn claim_files(&self, meta: &Metainfo) -> Result<(), InfoHash> {
+        let Ok(root) = storage_root(&self.save_path, meta) else {
+            return Ok(());
+        };
+        let paths: Vec<PathBuf> = meta
+            .info
+            .files
+            .iter()
+            .filter_map(|f| storage::sanitise_path(&f.path).ok())
+            .map(|p| root.join(p))
+            .collect();
+        self.shared.claim_paths(self.ih, &paths)
+    }
+
     /// Builds the torrent, opening its storage when the metadata is known, and
     /// returns it with the receiver of its status.
     pub(crate) async fn new(
@@ -571,6 +600,7 @@ impl Torrent {
             meta_solo: None,
             trackers: Vec::new(),
             announcing: false,
+            announce_round: 0,
             next_announce_ms: 0,
             started_sent: false,
             completed_pending: false,
@@ -664,6 +694,13 @@ impl Torrent {
         self.private = meta.info.private;
         self.comment = meta.comment.clone();
         self.name = meta.info.name.clone();
+        if let Err(other) = self.claim_files(&meta) {
+            self.error = Some(format!(
+                "its files would overlap with torrent {other}, which is in the same place"
+            ));
+            self.failed_meta = Some(meta);
+            return;
+        }
         let (m, sp, sub, pr, rd) = (
             Arc::clone(&meta),
             self.save_path.clone(),
@@ -963,6 +1000,8 @@ impl Torrent {
                     self.paused = false;
                     self.stopped_by_ratio = false;
                     self.started_sent = false;
+                    self.announce_round += 1;
+                    self.announcing = false;
                     self.next_announce_ms = 0;
                     self.next_dht_ms = 0;
                     self.resume_dirty = true;
@@ -1021,11 +1060,16 @@ impl Torrent {
                 self.wait_hashing(internal).await;
                 self.drop_all_buffers();
                 resume::remove(&self.shared.data_dir, &self.ih).await;
+                let mut result = Ok(());
                 if delete_data && let Some(r) = &self.ready {
                     let s = Arc::clone(&r.storage);
-                    let _ = tokio::task::spawn_blocking(move || s.delete_files()).await;
+                    result = match tokio::task::spawn_blocking(move || s.delete_files()).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(format!("removed, but some files were not deleted: {e}")),
+                        Err(e) => Err(format!("removed, but deleting files failed: {e}")),
+                    };
                 }
-                let _ = reply.send(());
+                let _ = reply.send(result);
                 return true;
             }
             TorrentCmd::Shutdown(reply) => {
@@ -1084,6 +1128,9 @@ impl Torrent {
 
     fn stop_activity(&mut self) {
         self.close_all();
+        // A round still running belongs to the old session of this torrent.
+        self.announce_round += 1;
+        self.announcing = false;
         if self.started_sent {
             self.announce_stopped();
             self.started_sent = false;
@@ -2236,15 +2283,34 @@ impl Torrent {
                 data,
             } => self.on_hashed(index, ok, write, data),
             Internal::Dialed { addr, result, slot } => self.on_dialed(addr, result, slot),
-            Internal::Tracker { url, result } => self.on_tracker(url, result),
-            Internal::AnnounceDone => {
+            Internal::Tracker { round, url, result } => {
+                if round == self.announce_round {
+                    self.on_tracker(url, result);
+                }
+            }
+            Internal::AnnounceDone { round, event } => {
+                if round != self.announce_round {
+                    return;
+                }
                 self.announcing = false;
+                if self.announce_ok && event == Event::Completed {
+                    self.completed_pending = false;
+                }
+                if !self.announce_ok && event == Event::Started {
+                    self.started_sent = false;
+                }
                 let wait = if self.announce_ok {
                     self.min_interval_ms
                 } else {
                     ANNOUNCE_RETRY_MS
                 };
-                self.next_announce_ms = self.now() + wait;
+                // Completion that happened during this round is told at once.
+                let now = self.now();
+                self.next_announce_ms = if self.completed_pending && event != Event::Completed {
+                    now
+                } else {
+                    now + wait
+                };
             }
             Internal::DhtPeers(addrs) => {
                 for a in addrs {
@@ -2353,10 +2419,12 @@ impl Torrent {
         } else {
             Event::None
         };
+        // `completed` stays pending until a round carrying it succeeds.
         self.started_sent = true;
-        self.completed_pending = false;
         self.announcing = true;
         self.announce_ok = false;
+        self.announce_round += 1;
+        let round = self.announce_round;
         let req = self.announce_request(event);
         let tiers = self.tiers_now();
         let client = self.shared.tracker();
@@ -2366,13 +2434,13 @@ impl Torrent {
                 for url in tier {
                     let result = client.announce(&url, &req).await.map_err(|e| e.to_string());
                     let ok = result.is_ok();
-                    let _ = tx.send(Internal::Tracker { url, result });
+                    let _ = tx.send(Internal::Tracker { round, url, result });
                     if ok {
                         break;
                     }
                 }
             }
-            let _ = tx.send(Internal::AnnounceDone);
+            let _ = tx.send(Internal::AnnounceDone { round, event });
         });
     }
 
