@@ -36,6 +36,8 @@ use crate::storage::disk::Storage;
 
 /// An inbound stream must send its first 20 bytes within this time.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
+/// Blocks we never asked for (or cancelled long ago) tolerated from a peer.
+const UNSOLICITED_MAX: u32 = 32;
 /// Bytes read from the socket at once.
 const READ_CHUNK: usize = 64 * 1024;
 /// Frames queued for the writer task.
@@ -107,6 +109,13 @@ impl RateLimits {
         lock(&self.up).set_rate(up, now);
     }
 
+    /// Takes `n` bytes of the upload (`up`) or download bucket now, or says
+    /// how many milliseconds to wait.
+    fn try_take(&self, up: bool, n: u64) -> Result<(), u64> {
+        let bucket = if up { &self.up } else { &self.down };
+        lock(bucket).try_take(n, self.clock.now_ms())
+    }
+
     async fn take(&self, up: bool, n: u64) {
         let bucket = if up { &self.up } else { &self.down };
         loop {
@@ -172,19 +181,37 @@ impl ServeState {
             .clone()
     }
 
-    /// Checks a request: storage present, piece held, block inside the piece
-    /// and at most one block long.
-    fn valid(&self, b: &BlockRef) -> bool {
+    /// Checks a request: at most one block long, inside the piece, and for
+    /// a piece we hold.
+    fn check(&self, b: &BlockRef) -> RequestCheck {
+        if b.length == 0 || b.length > limits::BLOCK_SIZE {
+            return RequestCheck::Invalid;
+        }
         let Some(storage) = self.storage() else {
-            return false;
+            return RequestCheck::NotHeld;
         };
-        let have = self.have.read().unwrap_or_else(PoisonError::into_inner);
         let size = storage.layout().piece_size(b.index);
-        b.length > 0
-            && b.length <= limits::BLOCK_SIZE
-            && have.has(b.index)
-            && u64::from(b.begin) + u64::from(b.length) <= u64::from(size)
+        if u64::from(b.begin) + u64::from(b.length) > u64::from(size) {
+            return RequestCheck::Invalid;
+        }
+        let have = self.have.read().unwrap_or_else(PoisonError::into_inner);
+        if have.has(b.index) {
+            RequestCheck::Valid
+        } else {
+            RequestCheck::NotHeld
+        }
     }
+}
+
+/// Outcome of [`ServeState::check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestCheck {
+    /// Serve it.
+    Valid,
+    /// A piece we do not hold (any more): ignored.
+    NotHeld,
+    /// Malformed: the peer is dropped.
+    Invalid,
 }
 
 /// Which transport a connection runs over.
@@ -638,21 +665,84 @@ struct Link {
     last_write_ms: AtomicU64,
 }
 
-enum Out {
-    Frame(Vec<u8>),
-    Block(BlockRef, u64),
+impl Link {
+    /// True when a queued upload was cancelled or made stale by a choke since.
+    /// Consumes the cancel mark.
+    fn stale(&self, b: &BlockRef, generation: u64) -> bool {
+        generation != self.choke_gen.load(Ordering::Relaxed) || lock(&self.cancelled).remove(b)
+    }
+}
+
+/// The two queues to the writer task. Control frames (requests, haves,
+/// chokes, extension messages) always go out before queued uploads, so a low
+/// upload cap never holds them back.
+struct Outbox {
+    frames: mpsc::Sender<Vec<u8>>,
+    blocks: mpsc::Sender<(BlockRef, u64)>,
+}
+
+impl Outbox {
+    async fn frame(&self, bytes: Vec<u8>) -> Result<(), CloseReason> {
+        self.frames
+            .send(bytes)
+            .await
+            .map_err(|_| CloseReason::Io("writer stopped".into()))
+    }
+
+    async fn message(&self, msg: &Message) -> Result<(), CloseReason> {
+        let mut v = Vec::new();
+        super::encode(msg, &mut v);
+        self.frame(v).await
+    }
+}
+
+/// Our outstanding requests to the peer, to refuse blocks nobody asked for.
+#[derive(Default)]
+struct Requests {
+    open: HashSet<BlockRef>,
+    /// Cancelled, or dropped by the peer's choke: may still arrive in flight.
+    late: HashSet<BlockRef>,
+    unsolicited: u32,
+}
+
+impl Requests {
+    fn sent(&mut self, b: BlockRef) {
+        self.late.remove(&b);
+        self.open.insert(b);
+    }
+
+    fn cancelled(&mut self, b: BlockRef) {
+        if self.open.remove(&b) {
+            if self.late.len() >= CANCELLED_MAX {
+                self.late.clear();
+            }
+            self.late.insert(b);
+        }
+    }
+
+    fn choked(&mut self) {
+        let open: Vec<BlockRef> = self.open.drain().collect();
+        for b in open {
+            self.open.insert(b);
+            self.cancelled(b);
+        }
+    }
+
+    /// Accounts an arriving block; false when the peer sends too many
+    /// blocks we never asked for.
+    fn arrived(&mut self, b: &BlockRef) -> bool {
+        if self.open.remove(b) || self.late.remove(b) {
+            return true;
+        }
+        self.unsolicited += 1;
+        self.unsolicited <= UNSOLICITED_MAX
+    }
 }
 
 /// Runs the connection until it ends; reports [`PeerEvent::Closed`] last.
 pub async fn run(est: Established, mut ctx: ConnCtx) {
     let reason = run_inner(est, &mut ctx).await;
     let _ = ctx.events.send((ctx.key, PeerEvent::Closed(reason))).await;
-}
-
-fn frame(msg: &Message) -> Out {
-    let mut v = Vec::new();
-    super::encode(msg, &mut v);
-    Out::Frame(v)
 }
 
 async fn run_inner(est: Established, ctx: &mut ConnCtx) -> CloseReason {
@@ -669,19 +759,28 @@ async fn run_inner(est: Established, ctx: &mut ConnCtx) -> CloseReason {
         cancelled: Mutex::new(HashSet::new()),
         last_write_ms: AtomicU64::new(ctx.clock.now_ms()),
     });
-    let (out_tx, out_rx) = mpsc::channel(WRITE_QUEUE);
+    let (frames_tx, frames_rx) = mpsc::channel(WRITE_QUEUE);
+    let (blocks_tx, blocks_rx) = mpsc::channel(WRITE_QUEUE);
     let writer = tokio::spawn(write_loop(
-        wr,
-        encrypt,
-        out_rx,
-        Arc::clone(&link),
-        Arc::clone(&ctx.serve),
-        Arc::clone(&ctx.limits),
-        Arc::clone(&ctx.stats),
-        ctx.clock,
+        Writer {
+            wr,
+            encrypt,
+            link: Arc::clone(&link),
+            serve: Arc::clone(&ctx.serve),
+            limits: Arc::clone(&ctx.limits),
+            stats: Arc::clone(&ctx.stats),
+            clock: ctx.clock,
+            out: Vec::new(),
+        },
+        frames_rx,
+        blocks_rx,
     ));
-    let reason = read_loop(&mut rd, &mut decrypt, leftover, ctx, &link, &out_tx).await;
-    drop(out_tx);
+    let outbox = Outbox {
+        frames: frames_tx,
+        blocks: blocks_tx,
+    };
+    let reason = read_loop(&mut rd, &mut decrypt, leftover, ctx, &link, &outbox).await;
+    drop(outbox);
     // Let queued frames go out (a final cancel, a choke) before closing, briefly.
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     reason
@@ -693,14 +792,15 @@ async fn read_loop(
     leftover: Vec<u8>,
     ctx: &mut ConnCtx,
     link: &Link,
-    out: &mpsc::Sender<Out>,
+    out: &Outbox,
 ) -> CloseReason {
     let mut decoder = Decoder::new(ctx.max_message_len);
     decoder.push(&leftover);
     let mut am_choking = true;
+    let mut requests = Requests::default();
     for m in std::mem::take(&mut ctx.first) {
-        if out.send(frame(&m)).await.is_err() {
-            return CloseReason::Io("writer stopped".into());
+        if let Err(r) = out.message(&m).await {
+            return r;
         }
     }
     let mut last_read = ctx.clock.now_ms();
@@ -712,7 +812,8 @@ async fn read_loop(
         loop {
             match decoder.next() {
                 Ok(Some(msg)) => {
-                    if let Err(r) = handle_message(msg, ctx, link, out, am_choking).await {
+                    let r = handle_message(msg, ctx, link, out, am_choking, &mut requests).await;
+                    if let Err(r) = r {
                         return r;
                     }
                 }
@@ -725,9 +826,8 @@ async fn read_loop(
             biased;
             cmd = ctx.cmds.recv() => {
                 let Some(cmd) = cmd else { return CloseReason::Closed };
-                match handle_cmd(cmd, link, out, &mut am_choking).await {
-                    Ok(()) => {}
-                    Err(r) => return r,
+                if let Err(r) = handle_cmd(cmd, link, out, &mut am_choking, &mut requests).await {
+                    return r;
                 }
             }
             n = rd.read(&mut buf) => {
@@ -751,9 +851,9 @@ async fn read_loop(
                 }
                 let wrote = link.last_write_ms.load(Ordering::Relaxed);
                 if now.saturating_sub(wrote) > ms(limits::KEEPALIVE_INTERVAL)
-                    && out.send(frame(&Message::KeepAlive)).await.is_err()
+                    && let Err(r) = out.message(&Message::KeepAlive).await
                 {
-                    return CloseReason::Io("writer stopped".into());
+                    return r;
                 }
             }
         }
@@ -767,8 +867,9 @@ fn ms(d: Duration) -> u64 {
 async fn handle_cmd(
     cmd: PeerCmd,
     link: &Link,
-    out: &mpsc::Sender<Out>,
+    out: &Outbox,
     am_choking: &mut bool,
+    requests: &mut Requests,
 ) -> Result<(), CloseReason> {
     let msgs: Vec<Message> = match cmd {
         PeerCmd::Choke => {
@@ -789,8 +890,18 @@ async fn handle_cmd(
         PeerCmd::Interested => vec![Message::Interested],
         PeerCmd::NotInterested => vec![Message::NotInterested],
         PeerCmd::Haves(v) => v.into_iter().map(Message::Have).collect(),
-        PeerCmd::Request(v) => v.into_iter().map(Message::Request).collect(),
-        PeerCmd::Cancel(v) => v.into_iter().map(Message::Cancel).collect(),
+        PeerCmd::Request(v) => {
+            for b in &v {
+                requests.sent(*b);
+            }
+            v.into_iter().map(Message::Request).collect()
+        }
+        PeerCmd::Cancel(v) => {
+            for b in &v {
+                requests.cancelled(*b);
+            }
+            v.into_iter().map(Message::Cancel).collect()
+        }
         PeerCmd::Extended { id, payload } => vec![Message::Extended { id, payload }],
         PeerCmd::Close => return Err(CloseReason::Closed),
     };
@@ -798,37 +909,45 @@ async fn handle_cmd(
     for m in &msgs {
         super::encode(m, &mut bytes);
     }
-    out.send(Out::Frame(bytes))
-        .await
-        .map_err(|_| CloseReason::Io("writer stopped".into()))
+    out.frame(bytes).await
 }
 
 async fn handle_message(
     msg: Message,
     ctx: &ConnCtx,
     link: &Link,
-    out: &mpsc::Sender<Out>,
+    out: &Outbox,
     am_choking: bool,
+    requests: &mut Requests,
 ) -> Result<(), CloseReason> {
     let ev = match msg {
         Message::KeepAlive => return Ok(()),
-        Message::Choke => PeerEvent::Choke,
+        Message::Choke => {
+            requests.choked();
+            PeerEvent::Choke
+        }
         Message::Unchoke => PeerEvent::Unchoke,
         Message::Interested => PeerEvent::Interested,
         Message::NotInterested => PeerEvent::NotInterested,
         Message::Have(i) => PeerEvent::Have(i),
         Message::Bitfield(b) => PeerEvent::Bitfield(b),
         Message::Request(b) => {
-            if !ctx.serve.valid(&b) {
-                return Err(CloseReason::Protocol(format!(
-                    "bad request for piece {} at {} length {}",
-                    b.index, b.begin, b.length
-                )));
+            match ctx.serve.check(&b) {
+                RequestCheck::Valid => {}
+                // A piece we lost (a recheck, say): ignore, the peer did nothing wrong.
+                RequestCheck::NotHeld => return Ok(()),
+                RequestCheck::Invalid => {
+                    return Err(CloseReason::Protocol(format!(
+                        "bad request for piece {} at {} length {}",
+                        b.index, b.begin, b.length
+                    )));
+                }
             }
             if !am_choking {
                 lock(&link.cancelled).remove(&b);
-                let gen_now = link.choke_gen.load(Ordering::Relaxed);
-                out.send(Out::Block(b, gen_now))
+                let generation = link.choke_gen.load(Ordering::Relaxed);
+                out.blocks
+                    .send((b, generation))
                     .await
                     .map_err(|_| CloseReason::Io("writer stopped".into()))?;
             }
@@ -843,6 +962,23 @@ async fn handle_message(
             return Ok(());
         }
         Message::Piece { index, begin, data } => {
+            let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            if length > limits::BLOCK_SIZE {
+                return Err(CloseReason::Protocol(format!(
+                    "block of {length} bytes is larger than {}",
+                    limits::BLOCK_SIZE
+                )));
+            }
+            let b = BlockRef {
+                index,
+                begin,
+                length,
+            };
+            if !requests.arrived(&b) {
+                return Err(CloseReason::Protocol(
+                    "too many blocks we did not request".into(),
+                ));
+            }
             ctx.stats
                 .record(false, data.len() as u64, ctx.clock.now_ms());
             PeerEvent::Block { index, begin, data }
@@ -870,72 +1006,121 @@ async fn handle_message(
         .map_err(|_| CloseReason::Closed)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_loop(
-    mut wr: WriteHalf<BoxStream>,
-    mut encrypt: Option<Rc4>,
-    mut rx: mpsc::Receiver<Out>,
+/// The writer task's state: the write half, the cipher and what it needs to
+/// serve blocks.
+struct Writer {
+    wr: WriteHalf<BoxStream>,
+    encrypt: Option<Rc4>,
     link: Arc<Link>,
     serve: Arc<ServeState>,
     limits: Arc<RateLimits>,
     stats: Arc<ConnStats>,
     clock: Clock,
+    /// Bytes to send, reused between batches.
+    out: Vec<u8>,
+}
+
+impl Writer {
+    async fn flush(&mut self) -> io::Result<()> {
+        flush(&mut self.wr, &mut self.encrypt, &mut self.out).await?;
+        self.link
+            .last_write_ms
+            .store(self.clock.now_ms(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn put_block(&mut self, b: BlockRef, data: Vec<u8>) {
+        super::encode(
+            &Message::Piece {
+                index: b.index,
+                begin: b.begin,
+                data,
+            },
+            &mut self.out,
+        );
+        self.stats
+            .record(true, u64::from(b.length), self.clock.now_ms());
+    }
+}
+
+/// Sends control frames as they come and uploads in between. Unlimited:
+/// queued blocks are read from disk in one job per batch. Rate limited: one
+/// block at a time, and while it waits for tokens new frames still go out;
+/// the block is checked again for a cancel or a choke after the wait.
+async fn write_loop(
+    mut w: Writer,
+    mut frames: mpsc::Receiver<Vec<u8>>,
+    mut blocks: mpsc::Receiver<(BlockRef, u64)>,
 ) -> io::Result<()> {
-    let mut batch = Vec::with_capacity(WRITE_BATCH);
-    while let Some(first) = rx.recv().await {
-        batch.push(first);
-        while batch.len() < WRITE_BATCH {
-            match rx.try_recv() {
-                Ok(o) => batch.push(o),
+    let mut pending: std::collections::VecDeque<(BlockRef, u64)> = Default::default();
+    let mut frames_open = true;
+    loop {
+        if pending.is_empty() {
+            tokio::select! {
+                biased;
+                f = frames.recv(), if frames_open => match f {
+                    Some(f) => w.out.extend_from_slice(&f),
+                    None => frames_open = false,
+                },
+                b = blocks.recv() => match b {
+                    Some(b) => pending.push_back(b),
+                    None if !frames_open => break,
+                    None => {}
+                },
+            }
+            if !frames_open && pending.is_empty() && blocks.is_closed() && blocks.is_empty() {
+                break;
+            }
+        }
+        while let Ok(f) = frames.try_recv() {
+            w.out.extend_from_slice(&f);
+        }
+        while pending.len() < WRITE_BATCH {
+            match blocks.try_recv() {
+                Ok(b) => pending.push_back(b),
                 Err(_) => break,
             }
         }
-        // Drop uploads cancelled or made stale by a choke, then read the rest from disk in one job.
-        let gen_now = link.choke_gen.load(Ordering::Relaxed);
-        {
-            let mut cancelled = lock(&link.cancelled);
-            batch.retain(|o| match o {
-                Out::Block(b, g) => *g == gen_now && !cancelled.remove(b),
-                Out::Frame(_) => true,
-            });
-        }
-        let blocks: Vec<BlockRef> = batch
-            .iter()
-            .filter_map(|o| match o {
-                Out::Block(b, _) => Some(*b),
-                Out::Frame(_) => None,
-            })
-            .collect();
-        let mut data = read_blocks(&serve, blocks).await?.into_iter();
-        let mut out = Vec::new();
-        let limited = lock(&limits.up).rate() > 0;
-        for item in batch.drain(..) {
-            match item {
-                Out::Frame(f) => out.extend_from_slice(&f),
-                Out::Block(b, _) => {
-                    let Some((_, bytes)) = data.next() else {
-                        continue;
-                    };
-                    if limited {
-                        flush(&mut wr, &mut encrypt, &mut out).await?;
+        pending.retain(|(b, g)| !w.link.stale(b, *g));
+        let limited = lock(&w.limits.up).rate() > 0;
+        if limited {
+            if let Some((b, g)) = pending.pop_front() {
+                w.flush().await?;
+                // Wait for tokens, letting control frames through meanwhile.
+                loop {
+                    match w.limits.try_take(true, u64::from(b.length)) {
+                        Ok(()) => break,
+                        Err(wait) => {
+                            let sleep =
+                                tokio::time::sleep(Duration::from_millis(wait.clamp(1, 1000)));
+                            tokio::select! {
+                                () = sleep => {}
+                                Some(f) = frames.recv(), if frames_open => {
+                                    w.out.extend_from_slice(&f);
+                                    w.flush().await?;
+                                }
+                            }
+                        }
                     }
-                    limits.take(true, u64::from(b.length)).await;
-                    super::encode(
-                        &Message::Piece {
-                            index: b.index,
-                            begin: b.begin,
-                            data: bytes,
-                        },
-                        &mut out,
-                    );
-                    stats.record(true, u64::from(b.length), clock.now_ms());
+                }
+                if w.link.stale(&b, g) {
+                    continue;
+                }
+                let mut got = read_blocks(&w.serve, vec![b]).await?;
+                if let Some((b, data)) = got.pop() {
+                    w.put_block(b, data);
                 }
             }
+        } else if !pending.is_empty() {
+            let batch: Vec<BlockRef> = pending.drain(..).map(|(b, _)| b).collect();
+            for (b, data) in read_blocks(&w.serve, batch).await? {
+                w.put_block(b, data);
+            }
         }
-        flush(&mut wr, &mut encrypt, &mut out).await?;
-        link.last_write_ms.store(clock.now_ms(), Ordering::Relaxed);
+        w.flush().await?;
     }
-    let _ = wr.shutdown().await;
+    w.flush().await?;
+    let _ = w.wr.shutdown().await;
     Ok(())
 }
 
@@ -973,4 +1158,122 @@ async fn read_blocks(
     })
     .await
     .map_err(io::Error::other)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Layout;
+    use crate::storage::disk::StorageParams;
+    use crate::testkit::{Rng, TorrentBuilder};
+
+    /// A seeding ServeState for a one file torrent of `len` bytes in `dir`.
+    fn serving(dir: &std::path::Path, len: usize) -> Arc<ServeState> {
+        let built = TorrentBuilder::single("w.bin", Rng::new(3).bytes(len))
+            .piece_length(16 * 1024)
+            .build();
+        let files: Vec<(Vec<String>, u64)> = built
+            .files
+            .iter()
+            .map(|(p, d)| (p.clone(), d.len() as u64))
+            .collect();
+        let layout = Layout::new(&files, built.piece_length).unwrap();
+        let storage = Storage::open(StorageParams::new(dir, dir, built.info_hash), layout).unwrap();
+        let count = u32::try_from(built.pieces.len()).unwrap();
+        for i in 0..count {
+            let start = i as usize * 16 * 1024;
+            let end = (start + 16 * 1024).min(len);
+            storage.write_piece(i, &built.data[start..end]).unwrap();
+        }
+        let serve = ServeState::default();
+        *serve.storage.write().unwrap() = Some(Arc::new(storage));
+        *serve.have.write().unwrap() = Bitfield::full(count);
+        Arc::new(serve)
+    }
+
+    #[tokio::test]
+    async fn control_frames_pass_rate_limited_uploads() {
+        let dir = std::env::temp_dir().join(format!("wp-conn-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let serve = serving(&dir, 10 * 16 * 1024);
+        let clock = Clock::new();
+        // 1 KiB/s: ten 16 KiB blocks would take minutes.
+        let limits = Arc::new(RateLimits::new(clock, 0, 1024));
+        let (ours, mut theirs) = tokio::io::duplex(1 << 20);
+        let boxed: BoxStream = Box::new(ours);
+        let (_rd, wr) = tokio::io::split(boxed);
+        let link = Arc::new(Link {
+            choke_gen: AtomicU64::new(0),
+            cancelled: Mutex::new(HashSet::new()),
+            last_write_ms: AtomicU64::new(0),
+        });
+        let (frames_tx, frames_rx) = mpsc::channel(16);
+        let (blocks_tx, blocks_rx) = mpsc::channel(16);
+        let writer = tokio::spawn(write_loop(
+            Writer {
+                wr,
+                encrypt: None,
+                link,
+                serve,
+                limits,
+                stats: Arc::new(ConnStats::default()),
+                clock,
+                out: Vec::new(),
+            },
+            frames_rx,
+            blocks_rx,
+        ));
+        for i in 0..10 {
+            let b = BlockRef {
+                index: i,
+                begin: 0,
+                length: 16 * 1024,
+            };
+            blocks_tx.send((b, 0)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut have = Vec::new();
+        super::super::encode(&Message::Have(7), &mut have);
+        frames_tx.send(have.clone()).await.unwrap();
+        // Read until the Have frame shows up; at most one block may come first.
+        let mut got = Vec::new();
+        let found = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = theirs.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(have.len()).any(|w| w == have.as_slice()) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "the Have frame waited behind uploads");
+        assert!(got.len() < 2 * (16 * 1024 + 13) + have.len());
+        writer.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrequested_blocks_are_counted() {
+        let b = |i| BlockRef {
+            index: i,
+            begin: 0,
+            length: 16,
+        };
+        let mut r = Requests::default();
+        r.sent(b(1));
+        r.sent(b(2));
+        r.cancelled(b(2));
+        assert!(r.arrived(&b(1)));
+        assert!(r.arrived(&b(2)), "a cancelled block may still arrive");
+        r.sent(b(3));
+        r.choked();
+        assert!(r.arrived(&b(3)), "in flight when the peer choked");
+        for _ in 0..UNSOLICITED_MAX {
+            assert!(r.arrived(&b(99)));
+        }
+        assert!(!r.arrived(&b(99)));
+    }
 }
