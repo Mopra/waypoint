@@ -136,6 +136,8 @@ pub enum TrackerError {
     Network(String),
     /// No answer in time.
     Timeout,
+    /// This tracker kind is switched off by configuration; says why.
+    Disabled(&'static str),
 }
 
 impl fmt::Display for TrackerError {
@@ -152,6 +154,7 @@ impl fmt::Display for TrackerError {
             TrackerError::UnsupportedUrl(u) => write!(f, "unsupported tracker url: {u}"),
             TrackerError::Network(e) => write!(f, "tracker network error: {e}"),
             TrackerError::Timeout => f.write_str("tracker timed out"),
+            TrackerError::Disabled(why) => write!(f, "tracker skipped: {why}"),
         }
     }
 }

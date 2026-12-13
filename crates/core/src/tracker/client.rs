@@ -1,6 +1,7 @@
 //! Edge: HTTP, HTTPS and UDP announce over `crate::net`.
 //!
-//! HTTP(S) goes through `net::http`. UDP trackers share one socket per address
+//! HTTP(S) goes through `net::http`, which dials hostnames with
+//! `dial::tcp_host`, so under a SOCKS5 proxy the proxy resolves them. UDP trackers share one socket per address
 //! family; a background task routes replies to waiting announces by
 //! transaction id (and source address), so many announces can run at once.
 //! Connection ids are cached per tracker address for their 60 second lifetime.
@@ -27,6 +28,8 @@ use crate::net::http::{self, HttpError};
 /// BEP 15 schedule (15 s, 30 s, 60 s) this gives up after 105 s; BEP 15 allows
 /// up to 9, which is over an hour and too slow to fall through to the next tracker.
 const UDP_ATTEMPTS: u32 = 3;
+/// Why UDP announces are refused while a SOCKS5 proxy is set.
+pub const UDP_PROXY_DISABLED: &str = "UDP trackers are disabled while a SOCKS5 proxy is set";
 
 /// Announces to trackers of any supported kind.
 pub struct TrackerClient {
@@ -40,10 +43,11 @@ pub struct TrackerClient {
 }
 
 impl TrackerClient {
-    /// Creates a client. The IPv4 UDP socket is opened now when the bind address
-    /// allows IPv4, so a bad bind address fails early; IPv6 opens on first use.
+    /// Creates a client. Opens no sockets: UDP sockets open on the first UDP
+    /// announce, so a client with a proxy (where UDP is refused) still works for
+    /// HTTP(S). Kept `async` and fallible for the contract.
     pub async fn new(net: NetConfig) -> io::Result<Self> {
-        let client = Self {
+        Ok(Self {
             net,
             http_timeout: limits::TRACKER_TIMEOUT,
             udp_first_timeout: udp::RETRY_BASE,
@@ -51,11 +55,7 @@ impl TrackerClient {
             udp_v4: OnceCell::new(),
             udp_v6: OnceCell::new(),
             connections: Mutex::new(HashMap::new()),
-        };
-        if client.net.bind_address.is_none_or(|ip| ip.is_ipv4()) {
-            client.endpoint(false).await?;
-        }
-        Ok(client)
+        })
     }
 
     /// Overrides timeouts: total HTTP time, first UDP retry timeout (doubles per
@@ -111,6 +111,10 @@ impl TrackerClient {
         url: &str,
         req: &AnnounceRequest,
     ) -> Result<AnnounceResponse, TrackerError> {
+        if self.net.proxy.is_some() {
+            // UDP cannot go through the proxy and must not leak around it (PLAN 4.4).
+            return Err(TrackerError::Disabled(UDP_PROXY_DISABLED));
+        }
         let (host, port) =
             parse_udp_url(url).ok_or_else(|| TrackerError::UnsupportedUrl(url.to_string()))?;
         let addrs = dial::resolve(&host, port, &self.net)

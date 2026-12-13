@@ -13,7 +13,8 @@ use waypoint_core::id::{InfoHash, PeerId};
 use waypoint_core::limits;
 use waypoint_core::net::dial::NetConfig;
 use waypoint_core::net::http::{self, HttpError};
-use waypoint_core::tracker::client::TrackerClient;
+use waypoint_core::net::socks5::ProxyConfig;
+use waypoint_core::tracker::client::{TrackerClient, UDP_PROXY_DISABLED};
 use waypoint_core::tracker::{AnnounceRequest, Event, TrackerError, udp};
 
 fn request() -> AnnounceRequest {
@@ -401,6 +402,85 @@ async fn udp_silent_tracker_times_out() {
     assert!(start.elapsed() >= Duration::from_millis(340));
     assert!(start.elapsed() < Duration::from_secs(3));
     drop(silent);
+}
+
+/// A minimal no-auth SOCKS5 proxy for one connection: records the requested
+/// target (domain name or IP) and forwards the stream to `upstream`.
+async fn socks5_proxy(
+    upstream: SocketAddr,
+) -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await.unwrap();
+        let mut methods = vec![0u8; usize::from(greet[1])];
+        s.read_exact(&mut methods).await.unwrap();
+        s.write_all(&[5, 0]).await.unwrap();
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await.unwrap();
+        let target = match head[3] {
+            3 => {
+                let mut len = [0u8; 1];
+                s.read_exact(&mut len).await.unwrap();
+                let mut name = vec![0u8; usize::from(len[0])];
+                s.read_exact(&mut name).await.unwrap();
+                format!("domain {}", String::from_utf8(name).unwrap())
+            }
+            1 => {
+                let mut ip = [0u8; 4];
+                s.read_exact(&mut ip).await.unwrap();
+                format!("ip {}", std::net::Ipv4Addr::from(ip))
+            }
+            other => format!("atyp {other}"),
+        };
+        let mut port = [0u8; 2];
+        s.read_exact(&mut port).await.unwrap();
+        let _ = tx.send(format!("{target}:{}", u16::from_be_bytes(port)));
+        s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut up = TcpStream::connect(upstream).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn proxy_allows_http_by_hostname_and_refuses_udp() {
+    let (http_addr, seen) = http_server(vec![with_length(&compact_body())]).await;
+    let (proxy_addr, target) = socks5_proxy(http_addr).await;
+    let net = NetConfig {
+        proxy: Some(ProxyConfig::parse(&format!("socks5://{proxy_addr}")).unwrap()),
+        ..NetConfig::default()
+    };
+    // No UDP socket is opened up front, so construction succeeds under a proxy.
+    let c = TrackerClient::new(net).await.unwrap();
+    assert_eq!(c.udp_local_addr(), None);
+
+    // A hostname that local DNS could never resolve: only the proxy sees it.
+    let url = format!(
+        "http://tracker.proxied.invalid:{}/announce",
+        http_addr.port()
+    );
+    let r = c.announce(&url, &request()).await.unwrap();
+    assert_eq!(r.peers, expected_peers());
+    assert_eq!(
+        target.await.unwrap(),
+        format!("domain tracker.proxied.invalid:{}", http_addr.port())
+    );
+    assert!(seen.lock().unwrap()[0].contains(&format!(
+        "\r\nHost: tracker.proxied.invalid:{}\r\n",
+        http_addr.port()
+    )));
+
+    let err = c
+        .announce("udp://127.0.0.1:6969/announce", &request())
+        .await
+        .unwrap_err();
+    assert_eq!(err, TrackerError::Disabled(UDP_PROXY_DISABLED));
+    assert!(err.to_string().contains("SOCKS5 proxy"));
+    assert_eq!(c.udp_local_addr(), None);
 }
 
 /// Public UDP trackers tried alongside the fixture's own. HTTPS coverage comes
