@@ -224,6 +224,9 @@ struct BookEntry {
     next_try_ms: u64,
     connected: bool,
     connecting: bool,
+    /// Known to have every piece (PEX flag or a bitfield seen before): not
+    /// worth a connection while we seed too.
+    seed: bool,
 }
 
 struct TrackerState {
@@ -945,13 +948,39 @@ impl Torrent {
     // Peers
 
     fn learn(&mut self, addr: SocketAddr) {
-        if addr.port() == 0 || addr.ip().is_unspecified() || self.book.len() >= BOOK_MAX {
+        self.learn_peer(addr, false);
+    }
+
+    /// Adds an address to the book; `seed` marks it as a known seed.
+    fn learn_peer(&mut self, addr: SocketAddr, seed: bool) {
+        if addr.port() == 0 || addr.ip().is_unspecified() || self.is_self(addr) {
             return;
         }
-        if self.is_self(addr) {
+        if let Some(e) = self.book.get_mut(&addr) {
+            e.seed |= seed;
             return;
         }
-        self.book.entry(addr).or_default();
+        if self.book.len() < BOOK_MAX {
+            self.book.insert(
+                addr,
+                BookEntry {
+                    seed,
+                    ..BookEntry::default()
+                },
+            );
+        }
+    }
+
+    /// While seeding: false when every tracker that answered reports no
+    /// leechers, so there is nobody to dial.
+    fn leechers_may_exist(&self) -> bool {
+        let answered: Vec<Option<u32>> = self
+            .trackers
+            .iter()
+            .filter(|t| t.status == "ok")
+            .map(|t| t.leechers)
+            .collect();
+        answered.is_empty() || answered.iter().any(|l| l.is_none_or(|n| n > 0))
     }
 
     fn is_self(&self, addr: SocketAddr) -> bool {
@@ -961,6 +990,10 @@ impl Torrent {
 
     fn connect_more(&mut self) {
         if !self.active() || self.checking {
+            return;
+        }
+        let complete = self.is_complete();
+        if complete && !self.leechers_may_exist() {
             return;
         }
         let now = self.now();
@@ -973,6 +1006,7 @@ impl Torrent {
             .filter(|(a, e)| {
                 !e.connected
                     && !e.connecting
+                    && !(complete && e.seed)
                     && e.next_try_ms <= now
                     && !self.banned.contains(&a.ip())
                     && net.can_reach(a)
@@ -1164,10 +1198,12 @@ impl Torrent {
         }
         self.meta_from.remove(&key);
         let now = self.now();
+        let seed = p.bitfield.as_ref().is_some_and(Bitfield::is_complete);
         if !p.incoming
             && let Some(e) = self.book.get_mut(&p.addr)
         {
             e.connected = false;
+            e.seed |= seed;
             if *reason != CloseReason::Closed {
                 e.failures += 1;
             }
@@ -1176,7 +1212,7 @@ impl Torrent {
         if let Some(l) = p.listen_addr
             && p.incoming
         {
-            self.learn(l);
+            self.learn_peer(l, seed);
         }
         self.rechoke = true;
     }
@@ -1243,8 +1279,9 @@ impl Torrent {
             PeerEvent::Metadata(m) => self.on_metadata_msg(key, m).await,
             PeerEvent::Pex(pex) => {
                 if !self.private {
-                    for a in pex.added {
-                        self.learn(a);
+                    for (i, a) in pex.added.into_iter().enumerate() {
+                        let flags = pex.added_flags.get(i).copied().unwrap_or(0);
+                        self.learn_peer(a, flags & PEX_FLAG_SEED != 0);
                     }
                 }
             }

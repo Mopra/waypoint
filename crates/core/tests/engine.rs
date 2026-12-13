@@ -206,12 +206,28 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     let name = format!("xfer-{enc:?}-{transport:?}").to_lowercase();
     let built = multi(&name, 7, &[300_000, 1, 0, 777_777, 65_536], 64 * 1024);
     let (a, id) = seeder(&name, &built, enc).await;
+    // Slow enough (about 2 s) that the connection shows in snapshots.
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(512),
+    ]))
+    .await
+    .unwrap();
     let b = node_with(&format!("{name}-b"), |s| s.encryption = enc, transport).await;
     add(&b, &built, false).await;
     connect(&b, id, &a).await;
-    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    let mut peers = Vec::new();
+    wait(&b, "seeding", 20, |s| {
+        let t = s.torrent(id);
+        if let Some(t) = t
+            && !t.peers.is_empty()
+        {
+            peers = t.peers.clone();
+        }
+        t.is_some_and(|t| t.detail.summary.state == TorrentState::Seeding)
+    })
+    .await;
     check_files(&built, &name, &b.root(), &[]);
-    let peers = b.view(id).peers;
+    assert!(!peers.is_empty(), "never saw the peer");
     if enc == Encryption::Require {
         assert!(peers.iter().all(|p| p.encrypted));
     }
@@ -220,13 +236,11 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     } else {
         PeerTransport::Tcp
     };
-    assert!(
-        peers
-            .iter()
-            .filter(|p| !p.flags.incoming)
-            .all(|p| p.transport == want),
-        "{peers:?}"
-    );
+    assert!(peers.iter().all(|p| p.transport == want), "{peers:?}");
+    // Both are seeds now: neither dials the other again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(a.view(id).peers.is_empty(), "{:?}", a.view(id).peers);
+    assert!(b.view(id).peers.is_empty(), "{:?}", b.view(id).peers);
     shutdown(a).await;
     shutdown(b).await;
 }
