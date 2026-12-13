@@ -30,7 +30,9 @@ pub(crate) async fn bind(
     port: u16,
     want_utp: bool,
 ) -> io::Result<(TcpListener, Option<UtpSocket>)> {
-    let ip = net.bind_address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let ip = net
+        .bind_address
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let mut last = None;
     for attempt in 0..PORT_TRIES {
         let try_port = if attempt == 0 { port } else { 0 };

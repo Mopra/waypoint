@@ -34,7 +34,7 @@ use crate::peer::ext::{
     PEX_FLAG_UTP, Pex, UT_METADATA, UT_PEX,
 };
 use crate::peer::{BlockRef, Message, max_message_len};
-use crate::pieces::{Bitfield, PeerKey, PiecePriority, Picker};
+use crate::pieces::{Bitfield, PeerKey, Picker, PiecePriority};
 use crate::storage::disk::{Storage, verify_all};
 use crate::storage::{self, FilePriority, Layout, ResumeData};
 use crate::tracker::{self, AnnounceRequest, AnnounceResponse, Event, TrackerKind};
@@ -144,7 +144,10 @@ pub(crate) enum TorrentCmd {
     Pause(oneshot::Sender<()>),
     Resume(oneshot::Sender<()>),
     Recheck(oneshot::Sender<()>),
-    SetPriorities(Vec<(usize, FilePriority)>, oneshot::Sender<Result<(), String>>),
+    SetPriorities(
+        Vec<(usize, FilePriority)>,
+        oneshot::Sender<Result<(), String>>,
+    ),
     AddPeers(Vec<SocketAddr>, oneshot::Sender<()>),
     Settings(oneshot::Sender<()>),
     Inbound(Box<Established>),
@@ -391,7 +394,12 @@ impl Torrent {
     pub(crate) async fn new(
         shared: Arc<Shared>,
         setup: Setup,
-    ) -> (Self, watch::Receiver<Arc<TorrentStatus>>, mpsc::Receiver<(PeerKey, PeerEvent)>, mpsc::UnboundedReceiver<Internal>) {
+    ) -> (
+        Self,
+        watch::Receiver<Arc<TorrentStatus>>,
+        mpsc::Receiver<(PeerKey, PeerEvent)>,
+        mpsc::UnboundedReceiver<Internal>,
+    ) {
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let ih = setup
@@ -405,10 +413,11 @@ impl Torrent {
             .as_ref()
             .map(|m| m.announce_tiers.clone())
             .unwrap_or_default();
-        if let Some(m) = &setup.magnet {
-            if !m.trackers.is_empty() && tiers.is_empty() {
-                tiers = m.trackers.iter().map(|t| vec![t.clone()]).collect();
-            }
+        if let Some(m) = &setup.magnet
+            && !m.trackers.is_empty()
+            && tiers.is_empty()
+        {
+            tiers = m.trackers.iter().map(|t| vec![t.clone()]).collect();
         }
         let name = setup
             .meta
@@ -580,8 +589,11 @@ impl Torrent {
             meta.info.total_length,
             &opened.have,
         );
-        *self.serve.storage.write().unwrap_or_else(PoisonError::into_inner) =
-            Some(Arc::clone(&opened.storage));
+        *self
+            .serve
+            .storage
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&opened.storage));
         let mut ready = Ready {
             meta,
             storage: opened.storage,
@@ -619,7 +631,11 @@ impl Torrent {
             }
         }
         r.file_have = file_have;
-        *self.serve.have.write().unwrap_or_else(PoisonError::into_inner) = have;
+        *self
+            .serve
+            .have
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = have;
     }
 
     fn start_check(&mut self, only: Option<Bitfield>) {
@@ -653,7 +669,12 @@ impl Torrent {
         for i in found.iter_set() {
             have.set(i);
         }
-        r.picker = Picker::new(count, r.meta.info.piece_length, r.meta.info.total_length, &have);
+        r.picker = Picker::new(
+            count,
+            r.meta.info.piece_length,
+            r.meta.info.total_length,
+            &have,
+        );
         apply_priorities(r);
         for (k, p) in &self.peers {
             if let Some(bf) = &p.bitfield {
@@ -900,16 +921,17 @@ impl Torrent {
 
     fn is_self(&self, addr: SocketAddr) -> bool {
         addr.port() == self.shared.listen_port
-            && (addr.ip().is_loopback()
-                || self.shared.settings().bind_address == Some(addr.ip()))
+            && (addr.ip().is_loopback() || self.shared.settings().bind_address == Some(addr.ip()))
     }
 
     fn connect_more(&mut self) {
-        if !self.active() || self.checking || self.is_complete() && self.ready.is_some() && self.seeds_only() {
+        if !self.active() || self.checking {
             return;
         }
         let now = self.now();
-        let mut slots = limits::PEERS_PER_TORRENT.saturating_sub(self.peers.len() + self.connecting);
+        let net = self.shared.net();
+        let mut slots =
+            limits::PEERS_PER_TORRENT.saturating_sub(self.peers.len() + self.connecting);
         let mut cands: Vec<SocketAddr> = self
             .book
             .iter()
@@ -918,7 +940,7 @@ impl Torrent {
                     && !e.connecting
                     && e.next_try_ms <= now
                     && !self.banned.contains(&a.ip())
-                    && self.shared.net().can_reach(a)
+                    && net.can_reach(a)
             })
             .map(|(a, _)| *a)
             .collect();
@@ -951,11 +973,6 @@ impl Torrent {
                 let _ = tx.send(Internal::Dialed { addr, result });
             });
         }
-    }
-
-    /// True when we only want to keep seeding: no point dialing more seeds.
-    fn seeds_only(&self) -> bool {
-        false
     }
 
     fn ours(&self) -> Ours {
@@ -1014,15 +1031,17 @@ impl Torrent {
         let (tx, rx) = mpsc::channel(PEER_QUEUE);
         let stats = Arc::new(ConnStats::default());
         let mut first = Vec::new();
-        let have = self.serve.have.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let have = self
+            .serve
+            .have
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if self.ready.is_some() && have.count() > 0 {
             first.push(Message::Bitfield(have.as_bytes().to_vec()));
         }
         if est.extensions {
-            let size = self
-                .ready
-                .as_ref()
-                .map(|r| r.meta.info_bytes.len() as u64);
+            let size = self.ready.as_ref().map(|r| r.meta.info_bytes.len() as u64);
             let hs = ExtHandshake::ours(size, self.shared.listen_port, self.private);
             first.push(Message::Extended {
                 id: ext::EXT_HANDSHAKE_ID,
@@ -1035,12 +1054,10 @@ impl Torrent {
         {
             first.push(Message::Port(port));
         }
-        let count = self
-            .ready
-            .as_ref()
-            .map_or(u32::try_from(limits::METADATA_MAX / 20).unwrap_or(u32::MAX), |r| {
-                r.meta.info.piece_count()
-            });
+        let count = self.ready.as_ref().map_or(
+            u32::try_from(limits::METADATA_MAX / 20).unwrap_or(u32::MAX),
+            |r| r.meta.info.piece_count(),
+        );
         let ctx = ConnCtx {
             key,
             events: self.events_tx.clone(),
@@ -1316,10 +1333,7 @@ impl Torrent {
             .as_ref()
             .and_then(|e| e.reqq)
             .map_or(PIPELINE_MAX, |q| (q as usize).max(limits::PIPELINE_DEPTH));
-        by_rate
-            .max(limits::PIPELINE_DEPTH)
-            .min(PIPELINE_MAX)
-            .min(cap)
+        by_rate.clamp(limits::PIPELINE_DEPTH, PIPELINE_MAX).min(cap)
     }
 
     /// Tops up a peer's request pipeline from the picker.
@@ -1329,8 +1343,7 @@ impl Torrent {
         }
         let now = self.now();
         let random = self.random();
-        let mem_full =
-            self.shared.piece_mem.load(Ordering::Relaxed) >= limits::PIECE_BUFFER_MAX;
+        let mem_full = self.shared.piece_mem.load(Ordering::Relaxed) >= limits::PIECE_BUFFER_MAX;
         let Some(r) = self.ready.as_mut() else {
             return;
         };
@@ -1439,7 +1452,9 @@ impl Torrent {
 
     fn on_hashed(&mut self, index: u32, ok: bool, write: io::Result<()>, data: Vec<u8>) {
         self.hashing.remove(&index);
-        self.shared.piece_mem.fetch_sub(data.len(), Ordering::Relaxed);
+        self.shared
+            .piece_mem
+            .fetch_sub(data.len(), Ordering::Relaxed);
         let contributors = self.contributors.remove(&index).unwrap_or_default();
         let Some(r) = self.ready.as_mut() else {
             return;
@@ -1758,7 +1773,10 @@ impl Torrent {
         let Some(id) = p.ext.as_ref().and_then(|e| e.id_for(UT_PEX)) else {
             return;
         };
-        if !first && p.pex_last_ms.is_some_and(|t| now.saturating_sub(t) < PEX_INTERVAL_MS) {
+        if !first
+            && p.pex_last_ms
+                .is_some_and(|t| now.saturating_sub(t) < PEX_INTERVAL_MS)
+        {
             return;
         }
         if first && p.pex_last_ms.is_some() {
@@ -1907,8 +1925,8 @@ impl Torrent {
                 t.leechers = resp.leechers;
                 t.peers = u32::try_from(resp.peers.len()).unwrap_or(u32::MAX);
                 self.announce_ok = true;
-                let interval = u64::from(resp.interval_secs.max(resp.min_interval_secs.unwrap_or(0)))
-                    * 1000;
+                let interval =
+                    u64::from(resp.interval_secs.max(resp.min_interval_secs.unwrap_or(0))) * 1000;
                 self.min_interval_ms = interval.clamp(ANNOUNCE_MIN_MS, ANNOUNCE_MAX_MS);
                 for a in resp.peers {
                     self.learn(a);
@@ -2115,8 +2133,7 @@ impl Torrent {
         // Metadata request timeouts.
         if self.ready.is_none() {
             for p in self.peers.values_mut() {
-                if p
-                    .meta_request
+                if p.meta_request
                     .is_some_and(|(_, t)| now.saturating_sub(t) > METADATA_TIMEOUT_MS)
                 {
                     p.meta_request = None;
@@ -2305,7 +2322,10 @@ impl Torrent {
                 .filter(|u| tracker::tracker_kind(u) == Some(TrackerKind::Udp))
                 .count();
             if udp > 0 {
-                reasons.push(format!("{udp} UDP tracker{} disabled by proxy", if udp == 1 { "" } else { "s" }));
+                reasons.push(format!(
+                    "{udp} UDP tracker{} disabled by proxy",
+                    if udp == 1 { "" } else { "s" }
+                ));
             }
         }
         let dht_on = self.shared.dht().is_some() && !self.private;
@@ -2360,10 +2380,50 @@ impl Torrent {
                 }
             })
             .collect();
-        let (size, piece_length, piece_count, pieces_have, have_bytes, files, wanted_pieces, wanted_have, wanted_left) =
-            match &self.ready {
-                Some(r) => {
-                    let info = &r.meta.info;
+        let (
+            size,
+            piece_length,
+            piece_count,
+            pieces_have,
+            have_bytes,
+            files,
+            wanted_pieces,
+            wanted_have,
+            wanted_left,
+        ) = match &self.ready {
+            Some(r) => {
+                let info = &r.meta.info;
+                let files = info
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| FileStatus {
+                        path: f.path.clone(),
+                        size: f.length,
+                        have: r.file_have.get(i).copied().unwrap_or(0),
+                        priority: storage::file_priority(&r.priorities, i),
+                    })
+                    .collect();
+                let have = r.picker.have();
+                let have_bytes = have
+                    .iter_set()
+                    .map(|i| u64::from(info.piece_size(i).unwrap_or(0)))
+                    .sum();
+                (
+                    info.total_length,
+                    info.piece_length,
+                    info.piece_count(),
+                    have.count(),
+                    have_bytes,
+                    files,
+                    r.picker.wanted_count(),
+                    r.picker.wanted_have_count(),
+                    r.picker.wanted_remaining_bytes(),
+                )
+            }
+            None => match &self.deferred {
+                Some((meta, prios)) => {
+                    let info = &meta.info;
                     let files = info
                         .files
                         .iter()
@@ -2371,47 +2431,26 @@ impl Torrent {
                         .map(|(i, f)| FileStatus {
                             path: f.path.clone(),
                             size: f.length,
-                            have: r.file_have.get(i).copied().unwrap_or(0),
-                            priority: storage::file_priority(&r.priorities, i),
+                            have: 0,
+                            priority: storage::file_priority(prios, i),
                         })
                         .collect();
-                    let have = r.picker.have();
-                    let have_bytes = have
-                        .iter_set()
-                        .map(|i| u64::from(info.piece_size(i).unwrap_or(0)))
-                        .sum();
+                    let wanted = info.piece_count();
                     (
                         info.total_length,
                         info.piece_length,
-                        info.piece_count(),
-                        have.count(),
-                        have_bytes,
+                        wanted,
+                        0,
+                        0,
                         files,
-                        r.picker.wanted_count(),
-                        r.picker.wanted_have_count(),
-                        r.picker.wanted_remaining_bytes(),
+                        wanted,
+                        0,
+                        info.total_length,
                     )
                 }
-                None => match &self.deferred {
-                    Some((meta, prios)) => {
-                        let info = &meta.info;
-                        let files = info
-                            .files
-                            .iter()
-                            .enumerate()
-                            .map(|(i, f)| FileStatus {
-                                path: f.path.clone(),
-                                size: f.length,
-                                have: 0,
-                                priority: storage::file_priority(prios, i),
-                            })
-                            .collect();
-                        let wanted = info.piece_count();
-                        (info.total_length, info.piece_length, wanted, 0, 0, files, wanted, 0, info.total_length)
-                    }
-                    None => (0, 0, 0, 0, 0, Vec::new(), 0, 0, 0),
-                },
-            };
+                None => (0, 0, 0, 0, 0, Vec::new(), 0, 0, 0),
+            },
+        };
         let trackers = self
             .trackers
             .iter()
@@ -2478,7 +2517,8 @@ fn apply_priorities(r: &mut Ready) -> Vec<(PeerKey, BlockRef)> {
 
 fn backoff(failures: u32) -> u64 {
     let base: u64 = 15_000;
-    base.saturating_mul(1u64 << failures.min(6)).min(30 * 60_000)
+    base.saturating_mul(1u64 << failures.min(6))
+        .min(30 * 60_000)
 }
 
 /// A client name from an Azureus style peer id (`-XX1234-`), raw text.

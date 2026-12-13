@@ -49,9 +49,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::app::model::{
-    Encryption, FileInfo, LoadedSource, PeerFlags, PeerInfo, Privacy, SessionStats,
-    SettingChange, Settings, Snapshot, SwarmText, TorrentDetail, TorrentId, TorrentState,
-    TorrentSummary, TorrentView, TrackerInfo, Transport, join_path,
+    Encryption, FileInfo, LoadedSource, PeerFlags, PeerInfo, Privacy, SessionStats, SettingChange,
+    Settings, Snapshot, SwarmText, TorrentDetail, TorrentId, TorrentState, TorrentSummary,
+    TorrentView, TrackerInfo, Transport, join_path,
 };
 use crate::dht::node::{DhtConfig, DhtHandle};
 use crate::id::{InfoHash, PeerId, hex_encode};
@@ -651,9 +651,7 @@ impl Session {
     }
 
     fn find(&self, id: TorrentId) -> Option<usize> {
-        self.torrents
-            .iter()
-            .position(|t| t.ih == id.info_hash())
+        self.torrents.iter().position(|t| t.ih == id.info_hash())
     }
 
     fn selected(&self, sel: Selection) -> Result<Vec<usize>, EngineError> {
@@ -747,7 +745,9 @@ impl Session {
         let fail = |e: io::Error| EngineError::Failed(format!("saving the torrent: {e}"));
         let (meta, magnet) = match source {
             LoadedSource::Torrent { meta, bytes } => {
-                resume::save_torrent(&data_dir, &ih, bytes).await.map_err(fail)?;
+                resume::save_torrent(&data_dir, &ih, bytes)
+                    .await
+                    .map_err(fail)?;
                 (Some(*meta), None)
             }
             LoadedSource::Magnet(m) => {
@@ -830,8 +830,11 @@ impl Session {
     }
 
     fn build(&self) -> Snapshot {
-        let statuses: Vec<Arc<TorrentStatus>> =
-            self.torrents.iter().map(|t| t.status.borrow().clone()).collect();
+        let statuses: Vec<Arc<TorrentStatus>> = self
+            .torrents
+            .iter()
+            .map(|t| t.status.borrow().clone())
+            .collect();
         build_snapshot(self.generation, &self.shared, &statuses)
     }
 }
@@ -945,7 +948,11 @@ fn torrent_view(t: &TorrentStatus) -> TorrentView {
                 path_from_torrent: join_path(&f.path),
                 size: f.size,
                 have: f.have,
-                progress: if f.size == 0 { 1.0 } else { ratio(f.have, f.size) },
+                progress: if f.size == 0 {
+                    1.0
+                } else {
+                    ratio(f.have, f.size)
+                },
                 priority: f.priority,
             })
             .collect(),

@@ -194,9 +194,15 @@ mod tests {
         let bytes = torrent_from_info(&built.info_bytes, &[vec!["http://t.example/a".into()]]);
         let meta = crate::metainfo::parse(&bytes).unwrap();
         assert_eq!(meta.info_hash, built.info_hash);
-        assert_eq!(meta.announce_tiers, vec![vec!["http://t.example/a".to_string()]]);
+        assert_eq!(
+            meta.announce_tiers,
+            vec![vec!["http://t.example/a".to_string()]]
+        );
         let bare = torrent_from_info(&built.info_bytes, &[]);
-        assert_eq!(crate::metainfo::parse(&bare).unwrap().info_hash, built.info_hash);
+        assert_eq!(
+            crate::metainfo::parse(&bare).unwrap().info_hash,
+            built.info_hash
+        );
     }
 
     #[tokio::test]
@@ -204,9 +210,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wp-resume-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ih = InfoHash([3; 20]);
-        save_magnet(&dir, &ih, "magnet:?xt=urn:btih:0303030303030303030303030303030303030303")
-            .await
-            .unwrap();
+        save_magnet(
+            &dir,
+            &ih,
+            "magnet:?xt=urn:btih:0303030303030303030303030303030303030303",
+        )
+        .await
+        .unwrap();
         let rd = ResumeData {
             info_hash: ih,
             bitfield: vec![0x80],

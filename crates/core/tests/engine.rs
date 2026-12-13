@@ -255,7 +255,9 @@ async fn corrupt_peer(built: &BuiltTorrent) -> (SocketAddr, std::sync::Arc<Atomi
     let counter = served.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
             let counter = counter.clone();
             tokio::spawn(async move {
                 let mut hs = [0u8; 68];
@@ -325,7 +327,8 @@ async fn corrupt_peer_is_banned_and_download_completes() {
     .unwrap();
     wait(&b, "the fake peer to serve and be dropped", 15, |s| {
         served.load(Ordering::Relaxed) >= 3
-            && s.torrent(id).is_some_and(|t| t.peers.iter().all(|p| p.addr != fake))
+            && s.torrent(id)
+                .is_some_and(|t| t.peers.iter().all(|p| p.addr != fake))
     })
     .await;
     let (a, _) = seeder("corrupt", &built, Encryption::Prefer).await;
@@ -364,7 +367,10 @@ async fn magnet_fetches_metadata_then_downloads() {
     })
     .await
     .unwrap();
-    assert_eq!(state(&b.e.snapshot(), id), Some(TorrentState::FetchingMetadata));
+    assert_eq!(
+        state(&b.e.snapshot(), id),
+        Some(TorrentState::FetchingMetadata)
+    );
     wait_state(&b, id, TorrentState::Seeding, 20).await;
     check_files(&built, "magnet", &b.root(), &[]);
     assert_eq!(b.view(id).files.len(), 2);
@@ -391,7 +397,9 @@ async fn pex_case(name: &str, private: bool) -> bool {
     let c = node(&format!("{name}-c"), Encryption::Require).await;
     add(&b, &built, true).await;
     add(&c, &built, false).await;
-    b.e.send(EngineCommand::Resume(Selection::All)).await.unwrap();
+    b.e.send(EngineCommand::Resume(Selection::All))
+        .await
+        .unwrap();
     connect(&b, id, &a).await;
     wait(&b, "B connected to A", 10, |s| {
         s.torrent(id).is_some_and(|t| !t.peers.is_empty())
@@ -443,7 +451,9 @@ async fn skipped_file_is_not_created_and_unskip_completes_it() {
     .await
     .unwrap();
     assert_eq!(b.view(id).files[1].priority, FilePriority::Skip);
-    b.e.send(EngineCommand::Resume(Selection::One(id))).await.unwrap();
+    b.e.send(EngineCommand::Resume(Selection::One(id)))
+        .await
+        .unwrap();
     connect(&b, id, &a).await;
     wait_state(&b, id, TorrentState::Seeding, 20).await;
     let paths = torrent_files(&built, "select", &b.root());
@@ -484,10 +494,18 @@ async fn restart_resumes_without_rehashing() {
     b.e.send(EngineCommand::Shutdown).await.unwrap();
     b.e.stopped().await;
     let saved = b.e.snapshot().torrent(id).map(|t| t.detail.pieces_have);
-    let b2 = start(&b.dir, settings(&b.dir, Encryption::Require), OutTransport::Tcp).await;
+    let b2 = start(
+        &b.dir,
+        settings(&b.dir, Encryption::Require),
+        OutTransport::Tcp,
+    )
+    .await;
     let first = b2.snapshot().torrent(id).cloned().expect("loaded");
     assert_ne!(first.detail.summary.state, TorrentState::Checking);
-    assert!(Some(first.detail.pieces_have) >= saved, "{first:?} vs {saved:?}");
+    assert!(
+        Some(first.detail.pieces_have) >= saved,
+        "{first:?} vs {saved:?}"
+    );
     assert!(first.detail.pieces_have > 0);
     let b2 = Node { e: b2, dir: b.dir };
     a.e.send(EngineCommand::ChangeSettings(vec![
@@ -516,7 +534,8 @@ async fn upload_cap_holds() {
     add(&b, &built, false).await;
     connect(&b, id, &a).await;
     wait(&b, "1 MiB", 15, |s| {
-        s.torrent(id).is_some_and(|t| t.detail.summary.have >= 1024 * 1024)
+        s.torrent(id)
+            .is_some_and(|t| t.detail.summary.have >= 1024 * 1024)
     })
     .await;
     let t0 = Instant::now();

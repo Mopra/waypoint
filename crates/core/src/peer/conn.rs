@@ -25,9 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
-use super::ext::{
-    EXT_HANDSHAKE_ID, ExtHandshake, MetadataMsg, OUR_UT_METADATA, OUR_UT_PEX, Pex,
-};
+use super::ext::{EXT_HANDSHAKE_ID, ExtHandshake, MetadataMsg, OUR_UT_METADATA, OUR_UT_PEX, Pex};
 use super::mse::{self, EncryptionPolicy, Initiator, MseError, Rc4, Receiver};
 use super::{BlockRef, Decoder, HANDSHAKE_LEN, Handshake, Message, PeerError};
 use crate::id::{InfoHash, PeerId};
