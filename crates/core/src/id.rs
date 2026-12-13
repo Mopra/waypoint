@@ -84,13 +84,13 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     bytes
         .chunks_exact(2)
         .map(|pair| match pair {
-            [hi, lo] => Some(digit(*hi)? << 4 | digit(*lo)?),
+            [hi, lo] => Some((digit(*hi)? << 4) | digit(*lo)?),
             _ => None,
         })
         .collect()
