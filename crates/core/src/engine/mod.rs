@@ -105,6 +105,9 @@ pub enum OutTransport {
 pub struct EngineOptions {
     /// Overrides the `transport` setting.
     pub transport: Option<OutTransport>,
+    /// Plaintext peer connections only, never MSE (benchmarks and tests;
+    /// overrides the encryption setting).
+    pub plaintext: bool,
 }
 
 /// One torrent or all of them. Ids are already resolved by `app`.
@@ -314,6 +317,7 @@ pub(crate) struct Shared {
     settings: RwLock<Settings>,
     net: NetConfig,
     transport: OutTransport,
+    pub(crate) plaintext: bool,
     tracker: Arc<TrackerClient>,
     dht: RwLock<Option<DhtHandle>>,
     registry: RwLock<HashMap<InfoHash, mpsc::Sender<TorrentCmd>>>,
@@ -338,6 +342,9 @@ impl Shared {
 
     /// The MSE policy for new connections. Strict privacy forces `Require`.
     pub(crate) fn policy(&self) -> EncryptionPolicy {
+        if self.plaintext {
+            return EncryptionPolicy::Prefer;
+        }
         let s = self.settings.read().unwrap_or_else(PoisonError::into_inner);
         match (s.encryption, s.privacy) {
             (_, Privacy::Strict) | (Encryption::Require, _) => EncryptionPolicy::Require,
@@ -519,6 +526,7 @@ impl Session {
             tracker: Arc::new(TrackerClient::new(net.clone()).await?),
             net,
             transport,
+            plaintext: opts.plaintext,
             settings: RwLock::new(s),
             dht: RwLock::new(None),
             registry: RwLock::new(HashMap::new()),

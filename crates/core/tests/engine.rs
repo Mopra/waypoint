@@ -64,6 +64,7 @@ async fn start(dir: &Path, s: Settings, transport: OutTransport) -> EngineHandle
         },
         EngineOptions {
             transport: Some(transport),
+            plaintext: false,
         },
     )
     .await
@@ -250,11 +251,13 @@ async fn require_drops_plaintext_inbound() {
     shutdown(a).await;
 }
 
-/// A fake peer on 127.0.0.2 that speaks plaintext and answers every request
-/// with garbage. Returns its address and a counter of served blocks.
-async fn corrupt_peer(built: &BuiltTorrent) -> (SocketAddr, std::sync::Arc<AtomicU32>) {
+/// A fake peer on `[::1]` (another IP than the good seeder on 127.0.0.1, so
+/// banning by IP is meaningful on every OS) that speaks plaintext and answers
+/// every request with garbage. Returns its address and a counter of served
+/// blocks, or `None` when the host has no IPv6 loopback.
+async fn corrupt_peer(built: &BuiltTorrent) -> Option<(SocketAddr, std::sync::Arc<AtomicU32>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let l = tokio::net::TcpListener::bind("[::1]:0").await.ok()?;
     let addr = l.local_addr().unwrap();
     let served = std::sync::Arc::new(AtomicU32::new(0));
     let ih = built.info_hash;
@@ -316,15 +319,27 @@ async fn corrupt_peer(built: &BuiltTorrent) -> (SocketAddr, std::sync::Arc<Atomi
             });
         }
     });
-    (addr, served)
+    Some((addr, served))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corrupt_peer_is_banned_and_download_completes() {
     let built = multi("corrupt", 11, &[400_000], 16 * 1024);
-    let (fake, served) = corrupt_peer(&built).await;
-    // B talks to the fake first, alone, so it gets bad pieces before the good seeder joins.
-    let b = node("corrupt-b", Encryption::Prefer).await;
+    let Some((fake, served)) = corrupt_peer(&built).await else {
+        eprintln!("skipped: this host has no IPv6 loopback for the fake peer");
+        return;
+    };
+    // B talks to the fake first, alone, so it gets bad pieces before the good
+    // seeder joins. No bind address, so B reaches both [::1] and 127.0.0.1.
+    let b = node_with(
+        "corrupt-b",
+        |s| {
+            s.encryption = Encryption::Prefer;
+            s.bind_address = None;
+        },
+        OutTransport::Tcp,
+    )
+    .await;
     let id = add(&b, &built, false).await;
     b.e.send(EngineCommand::AddPeers {
         id,

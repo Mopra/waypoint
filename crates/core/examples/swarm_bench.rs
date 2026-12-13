@@ -1,9 +1,9 @@
 //! Loopback benchmark (PLAN 5.3): two engines in one process, generated data,
 //! one seeds and one downloads. Prints MiB/s per mode.
 //!
-//! `cargo run --release -p waypoint-core --example swarm_bench -- [--size MiB] [--utp] [--piece KiB]`
+//! `cargo run --release -p waypoint-core --example swarm_bench -- [--size MiB] [--utp] [--piece KiB] [--runs N]`
 //!
-//! Runs plaintext (`prefer`) and MSE (`require`) over TCP, and with `--utp`
+//! Runs true plaintext (an engine option) and MSE (`require`) over TCP, and with `--utp`
 //! the same over uTP only.
 
 use std::net::SocketAddr;
@@ -25,7 +25,7 @@ fn arg(args: &[String], name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-async fn engine(dir: &Path, enc: Encryption, t: OutTransport) -> EngineHandle {
+async fn engine(dir: &Path, enc: Encryption, t: OutTransport, plain: bool) -> EngineHandle {
     Engine::start_with(
         EngineConfig {
             settings: Settings {
@@ -39,7 +39,10 @@ async fn engine(dir: &Path, enc: Encryption, t: OutTransport) -> EngineHandle {
             data_dir: dir.join("data"),
             config_file: None,
         },
-        EngineOptions { transport: Some(t) },
+        EngineOptions {
+            transport: Some(t),
+            plaintext: plain,
+        },
     )
     .await
     .expect("engine")
@@ -64,14 +67,14 @@ fn source(b: &BuiltTorrent) -> LoadedSource {
     }
 }
 
-async fn run(built: &BuiltTorrent, enc: Encryption, t: OutTransport) -> f64 {
+async fn run(built: &BuiltTorrent, enc: Encryption, t: OutTransport, plain: bool) -> f64 {
     let base: PathBuf = std::env::temp_dir().join(format!("wp-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (da, db) = (base.join("a"), base.join("b"));
     std::fs::create_dir_all(da.join("root")).unwrap();
     std::fs::write(da.join("root").join("bench.bin"), &built.data).unwrap();
-    let a = engine(&da, enc, t).await;
-    let b = engine(&db, enc, t).await;
+    let a = engine(&da, enc, t, plain).await;
+    let b = engine(&db, enc, t, plain).await;
     let id = TorrentId::from(built.info_hash);
     a.send(EngineCommand::Add {
         source: source(built),
@@ -117,16 +120,21 @@ async fn main() {
     let built = TorrentBuilder::single("bench.bin", data)
         .piece_length(piece)
         .build();
+    let runs = arg(&args, "--runs", 1);
     let mut modes = vec![
-        ("tcp prefer", Encryption::Prefer, OutTransport::Tcp),
-        ("tcp mse", Encryption::Require, OutTransport::Tcp),
+        ("tcp plaintext", OutTransport::Tcp, true),
+        ("tcp mse", OutTransport::Tcp, false),
     ];
     if utp {
-        modes.push(("utp prefer", Encryption::Prefer, OutTransport::Utp));
-        modes.push(("utp mse", Encryption::Require, OutTransport::Utp));
+        modes.push(("utp plaintext", OutTransport::Utp, true));
+        modes.push(("utp mse", OutTransport::Utp, false));
     }
-    for (name, enc, t) in modes {
-        let rate = run(&built, enc, t).await;
-        println!("{name:>14}: {rate:8.1} MiB/s");
+    for (name, t, plain) in modes {
+        let mut rates = Vec::new();
+        for _ in 0..runs {
+            rates.push(run(&built, Encryption::Require, t, plain).await);
+        }
+        let shown: Vec<String> = rates.iter().map(|r| format!("{r:7.1}")).collect();
+        println!("{name:>14}: {} MiB/s", shown.join(" "));
     }
 }

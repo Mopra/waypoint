@@ -58,10 +58,15 @@ pub(crate) async fn connect(
 ) -> Result<Established, HandshakeError> {
     let policy = shared.policy();
     let (stream, transport) = open(&shared, addr, None).await?;
-    let first = conn::outbound(stream, addr, transport, info_hash, ours, Some(policy)).await;
+    let mse = (!shared.plaintext).then_some(policy);
+    let first = conn::outbound(stream, addr, transport, info_hash, ours, mse).await;
     match first {
         Ok(est) => Ok(est),
-        Err(e) if policy == EncryptionPolicy::Prefer && !matches!(e, HandshakeError::Timeout) => {
+        Err(e)
+            if mse.is_some()
+                && policy == EncryptionPolicy::Prefer
+                && !matches!(e, HandshakeError::Timeout) =>
+        {
             let (stream, transport) = open(&shared, addr, Some(transport)).await?;
             conn::outbound(stream, addr, transport, info_hash, ours, None).await
         }
