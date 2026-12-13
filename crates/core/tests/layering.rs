@@ -23,6 +23,7 @@ const PURE_FILES: &[&str] = &[
     "core/src/storage/mod.rs",
     "core/src/dht/mod.rs",
     "core/src/net/rate.rs",
+    "core/src/utp/mod.rs",
     "core/src/app/model.rs",
 ];
 
