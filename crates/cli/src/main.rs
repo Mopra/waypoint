@@ -17,7 +17,8 @@ use clap::{Parser, Subcommand};
 use waypoint_core::app::commands::{Command, Target};
 use waypoint_core::app::model::TorrentSource;
 use waypoint_core::app::queries::{self, Query, QueryReply};
-use waypoint_core::app::{AppError, Origin, ReplyBody, Request};
+use waypoint_core::app::{AppError, Origin, Reply, ReplyBody, Request, RequestBody};
+use waypoint_core::storage::FilePriority;
 
 use crate::config::Paths;
 
@@ -74,6 +75,23 @@ enum Cmd {
         #[arg(long, value_name = "KIB")]
         up: Option<u32>,
     },
+    /// Set the download priority of files, by the index `wp files` shows.
+    #[command(group(clap::ArgGroup::new("priority").required(true).args(["skip", "normal", "high"])))]
+    Select {
+        /// Id or unique prefix.
+        id: String,
+        /// File indexes with ranges, for example `0,3,5-9`, or `all`.
+        files: String,
+        /// Do not download these files (bytes already on disk stay).
+        #[arg(long)]
+        skip: bool,
+        /// Download these files.
+        #[arg(long)]
+        normal: bool,
+        /// Download these files before the others.
+        #[arg(long)]
+        high: bool,
+    },
     /// Hash a torrent's data again.
     Recheck {
         /// Id or unique prefix.
@@ -115,6 +133,9 @@ enum Cmd {
     Daemon,
     /// Ask the daemon to save state and exit.
     Stop,
+    /// Start a detached daemon and exit (used by auto start on Windows).
+    #[command(hide = true)]
+    SpawnDaemon,
     /// Run the MCP server on stdio.
     Mcp {
         /// Register the read only (query) tools only.
@@ -130,7 +151,11 @@ enum ConfigCmd {
         /// Setting key.
         key: Option<String>,
     },
-    /// Change a setting.
+    /// Change a setting. Keys: download_root, listen_port, encryption
+    /// (require or prefer), privacy (standard or strict), dht, down_limit_kib,
+    /// up_limit_kib, seed_ratio, auto_start, mcp_allow_delete_data,
+    /// bind_address, dht_bootstrap, proxy (socks5://user:pass@host:port or
+    /// none; the password is never shown), transport (both or tcp).
     Set {
         /// Setting key.
         key: String,
@@ -159,85 +184,132 @@ enum Show {
     Setting(String),
 }
 
-async fn run(cli: Cli) -> Result<(), String> {
-    let json = cli.json;
-    let (body, show) = match cli.command {
-        Cmd::Daemon => return daemon::run(&Paths::from_env()?).await,
-        Cmd::Mcp { read_only } => return mcp_placeholder(read_only),
-        Cmd::Stop => return stop(json).await,
-        Cmd::Inspect { source } => {
-            let report = queries::inspect_source(&source_arg(&source)?).await;
-            return print(
-                json,
-                report.map(|r| ReplyBody::Query(QueryReply::Inspect(Box::new(r)))),
-            );
-        }
+/// What a subcommand turns into. Only parsing: no rules.
+enum Plan {
+    /// `wp daemon`.
+    Daemon,
+    /// `wp mcp`.
+    Mcp { read_only: bool },
+    /// `wp spawn-daemon`.
+    SpawnDaemon,
+    /// `wp stop`: shut down a running daemon, never start one.
+    Stop,
+    /// `wp inspect`: answered here, no daemon needed.
+    Inspect(TorrentSource),
+    /// `wp select`: `all` needs the file count first.
+    Select {
+        id: String,
+        indexes: Indexes,
+        priority: FilePriority,
+    },
+    /// Send one request and show its reply.
+    Send(RequestBody, Show),
+}
+
+/// Turns a parsed subcommand into a plan.
+fn plan(cmd: Cmd) -> Result<Plan, String> {
+    let send = |body: RequestBody| Ok(Plan::Send(body, Show::Reply));
+    match cmd {
+        Cmd::Daemon => Ok(Plan::Daemon),
+        Cmd::Mcp { read_only } => Ok(Plan::Mcp { read_only }),
+        Cmd::SpawnDaemon => Ok(Plan::SpawnDaemon),
+        Cmd::Stop => Ok(Plan::Stop),
+        Cmd::Inspect { source } => Ok(Plan::Inspect(source_arg(&source)?)),
         Cmd::Add {
             source,
             dir,
             paused,
-        } => (
+        } => send(
             Command::AddTorrent {
                 source: source_arg(&source)?,
                 subdir: dir,
                 paused,
             }
             .into(),
-            Show::Reply,
         ),
-        Cmd::Pause { target } => (
-            Command::Pause(Target::from_arg(&target)).into(),
-            Show::Reply,
-        ),
-        Cmd::Resume { target } => (
-            Command::Resume(Target::from_arg(&target)).into(),
-            Show::Reply,
-        ),
+        Cmd::Pause { target } => send(Command::Pause(Target::from_arg(&target)).into()),
+        Cmd::Resume { target } => send(Command::Resume(Target::from_arg(&target)).into()),
         Cmd::Remove {
-            id,
-            delete_data,
-            yes,
-        } => {
-            if delete_data && !yes && !confirm_delete(&id)? {
-                return Err("not removed".into());
-            }
-            (Command::Remove { id, delete_data }.into(), Show::Reply)
-        }
-        Cmd::Limit { down, up } => (
+            id, delete_data, ..
+        } => send(Command::Remove { id, delete_data }.into()),
+        Cmd::Limit { down, up } => send(
             Command::SetLimits {
                 down_kib: down,
                 up_kib: up,
             }
             .into(),
-            Show::Reply,
         ),
-        Cmd::Recheck { id } => (Command::Recheck(id).into(), Show::Reply),
+        Cmd::Recheck { id } => send(Command::Recheck(id).into()),
+        Cmd::Select {
+            id,
+            files,
+            skip,
+            high,
+            ..
+        } => Ok(Plan::Select {
+            id,
+            indexes: parse_indexes(&files)?,
+            priority: if skip {
+                FilePriority::Skip
+            } else if high {
+                FilePriority::High
+            } else {
+                FilePriority::Normal
+            },
+        }),
         Cmd::Config {
             action: ConfigCmd::Set { key, value },
-        } => (Command::SetConfig { key, value }.into(), Show::Reply),
+        } => send(Command::SetConfig { key, value }.into()),
         Cmd::Config {
             action: ConfigCmd::Get { key },
-        } => (
+        } => Ok(Plan::Send(
             Query::GetConfig.into(),
             key.map_or(Show::Reply, Show::Setting),
-        ),
-        Cmd::List => (Query::ListTorrents.into(), Show::Reply),
-        Cmd::Status { id: Some(id) } => (Query::TorrentStatus(id).into(), Show::Reply),
-        Cmd::Status { id: None } => (Query::Stats.into(), Show::Reply),
-        Cmd::Peers { id } => (Query::Peers(id).into(), Show::Reply),
-        Cmd::Files { id } => (Query::Files(id).into(), Show::Reply),
-        Cmd::Trackers { id } => (Query::Trackers(id).into(), Show::Reply),
+        )),
+        Cmd::List => send(Query::ListTorrents.into()),
+        Cmd::Status { id: Some(id) } => send(Query::TorrentStatus(id).into()),
+        Cmd::Status { id: None } => send(Query::Stats.into()),
+        Cmd::Peers { id } => send(Query::Peers(id).into()),
+        Cmd::Files { id } => send(Query::Files(id).into()),
+        Cmd::Trackers { id } => send(Query::Trackers(id).into()),
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    let json = cli.json;
+    if let Cmd::Remove {
+        id,
+        delete_data: true,
+        yes: false,
+    } = &cli.command
+        && !confirm_delete(id)?
+    {
+        return Err("not removed".into());
+    }
+    let (body, show) = match plan(cli.command)? {
+        Plan::Daemon => return daemon::run(&Paths::from_env()?).await,
+        Plan::Mcp { read_only } => return mcp::run(read_only).await,
+        Plan::SpawnDaemon => {
+            return daemon::spawn_detached(&Paths::from_env()?)
+                .map_err(|e| format!("starting the daemon: {e}"));
+        }
+        Plan::Stop => return stop(json).await,
+        Plan::Inspect(source) => {
+            let report = queries::inspect_source(&source).await;
+            return print(
+                json,
+                report.map(|r| ReplyBody::Query(QueryReply::Inspect(Box::new(r)))),
+            );
+        }
+        Plan::Select {
+            id,
+            indexes,
+            priority,
+        } => return select(json, id, indexes, priority).await,
+        Plan::Send(body, show) => (body, show),
     };
-    let paths = Paths::from_env()?;
-    let auto_start = config::load_settings(&paths)?.auto_start;
-    let mut client = daemon::connect(&paths, auto_start).await?;
-    let reply = client
-        .call(&Request {
-            origin: Origin::Cli,
-            body,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut client = connect().await?;
+    let reply = call(&mut client, body).await?;
     match (show, reply) {
         (Show::Setting(key), Ok(ReplyBody::Query(QueryReply::Config(s)))) => {
             let value = s
@@ -254,11 +326,82 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-/// Placeholder until `mcp::run` exists (the MCP worker replaces this arm with
-/// `mcp::run(read_only).await`).
-fn mcp_placeholder(read_only: bool) -> Result<(), String> {
-    let _ = read_only;
-    Err("the MCP server is not built yet".into())
+async fn connect() -> Result<ipc::Client, String> {
+    let paths = Paths::from_env()?;
+    let auto_start = config::load_settings(&paths)?.auto_start;
+    daemon::connect(&paths, auto_start).await
+}
+
+async fn call(client: &mut ipc::Client, body: RequestBody) -> Result<Reply, String> {
+    client
+        .call(&Request {
+            origin: Origin::Cli,
+            body,
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Most file indexes one `wp select` accepts (the IPC frame caps the size).
+const SELECT_MAX: usize = 100_000;
+
+/// The files argument of `wp select`.
+#[derive(Debug, PartialEq, Eq)]
+enum Indexes {
+    /// Every file of the torrent.
+    All,
+    /// These indexes, as given.
+    List(Vec<usize>),
+}
+
+/// Parses `0,3,5-9` or `all`. Only syntax: the daemon checks the indexes.
+fn parse_indexes(arg: &str) -> Result<Indexes, String> {
+    if arg.trim().eq_ignore_ascii_case("all") {
+        return Ok(Indexes::All);
+    }
+    let bad = |part: &str| format!("bad file index {part:?}: use a list like 0,3,5-9, or all");
+    let mut out = Vec::new();
+    for part in arg.split(',').map(str::trim) {
+        let (lo, hi) = match part.split_once('-') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (part, part),
+        };
+        let lo: usize = lo.parse().map_err(|_| bad(part))?;
+        let hi: usize = hi.parse().map_err(|_| bad(part))?;
+        if lo > hi {
+            return Err(bad(part));
+        }
+        if hi - lo >= SELECT_MAX || out.len() + (hi - lo) >= SELECT_MAX {
+            return Err(format!("at most {SELECT_MAX} file indexes at once"));
+        }
+        out.extend(lo..=hi);
+    }
+    Ok(Indexes::List(out))
+}
+
+/// `wp select`: `all` needs the file count first, so it asks for the files.
+async fn select(
+    json: bool,
+    id: String,
+    indexes: Indexes,
+    priority: FilePriority,
+) -> Result<(), String> {
+    let mut client = connect().await?;
+    let files = match indexes {
+        Indexes::List(list) => list,
+        Indexes::All => match call(&mut client, Query::Files(id.clone()).into()).await? {
+            Ok(ReplyBody::Query(QueryReply::Files(files))) => (0..files.len()).collect(),
+            Ok(_) => return Err("unexpected reply from the daemon".into()),
+            Err(e) => return print(json, Err(e)),
+        },
+    };
+    let cmd = Command::SetFilePriority {
+        id,
+        files,
+        priority,
+    };
+    let reply = call(&mut client, cmd.into()).await?;
+    print(json, reply)
 }
 
 async fn stop(json: bool) -> Result<(), String> {
@@ -323,7 +466,6 @@ fn confirm_delete(id: &str) -> Result<bool, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use waypoint_core::app::RequestBody;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -345,6 +487,11 @@ mod tests {
         ok(&["remove", "abc", "--delete-data", "--yes"]);
         ok(&["limit", "--down", "100", "--up", "0"]);
         ok(&["recheck", "abc"]);
+        ok(&["select", "abc", "0,2,5-7", "--skip"]);
+        ok(&["select", "abc", "all", "--high"]);
+        ok(&["select", "abc", "1", "--normal"]);
+        assert!(Cli::try_parse_from(["wp", "select", "abc", "1"]).is_err());
+        assert!(Cli::try_parse_from(["wp", "select", "abc", "1", "--skip", "--high"]).is_err());
         ok(&["config", "get"]);
         ok(&["config", "get", "listen_port"]);
         ok(&["config", "set", "listen_port", "7000"]);
@@ -359,6 +506,31 @@ mod tests {
         let cli = ok(&["mcp", "--read-only"]);
         assert!(matches!(cli.command, Cmd::Mcp { read_only: true }));
         assert!(Cli::try_parse_from(["wp", "limit", "--down", "-5"]).is_err());
+    }
+
+    #[test]
+    fn index_lists_and_ranges() {
+        assert_eq!(parse_indexes("all").unwrap(), Indexes::All);
+        assert_eq!(parse_indexes(" ALL ").unwrap(), Indexes::All);
+        assert_eq!(
+            parse_indexes("0,2,5-7").unwrap(),
+            Indexes::List(vec![0, 2, 5, 6, 7])
+        );
+        assert_eq!(parse_indexes("3 - 3").unwrap(), Indexes::List(vec![3]));
+        for bad in [
+            "",
+            "a",
+            "1,",
+            "-1",
+            "5-2",
+            "1-x",
+            "1--2",
+            "0-18446744073709551615",
+        ] {
+            assert!(parse_indexes(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_indexes(&format!("0-{}", SELECT_MAX - 1)).is_ok());
+        assert!(parse_indexes(&format!("0-{SELECT_MAX}")).is_err());
     }
 
     #[test]

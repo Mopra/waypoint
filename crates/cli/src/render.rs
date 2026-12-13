@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use waypoint_core::app::commands::CommandOutcome;
 use waypoint_core::app::model::{
-    FileInfo, InspectReport, PeerInfo, SessionStats, Settings, TorrentDetail, TorrentSummary,
-    TrackerInfo,
+    FileInfo, FilePriority, InspectReport, PeerInfo, SessionStats, Settings, TorrentDetail,
+    TorrentSummary, TrackerInfo,
 };
 use waypoint_core::app::queries::QueryReply;
 use waypoint_core::app::{AppError, ReplyBody};
@@ -183,11 +183,12 @@ fn files(list: &[FileInfo]) -> String {
         return "no files yet".into();
     }
     table(
-        &["#", "DONE", "SIZE", "PATH"],
+        &["#", "PRIORITY", "DONE", "SIZE", "PATH"],
         list.iter()
             .map(|f| {
                 vec![
                     f.index.to_string(),
+                    priority(f.priority).into(),
                     percent(f.progress),
                     bytes(f.size),
                     f.path_from_torrent.to_string(),
@@ -372,6 +373,14 @@ fn duration(secs: u64) -> String {
     }
 }
 
+fn priority(p: FilePriority) -> &'static str {
+    match p {
+        FilePriority::Skip => "skip",
+        FilePriority::Normal => "normal",
+        FilePriority::High => "high",
+    }
+}
+
 fn yes_no(b: bool) -> String {
     if b { "yes".into() } else { "no".into() }
 }
@@ -457,6 +466,38 @@ mod tests {
         assert_eq!(duration(3661), "1h01m");
         assert_eq!(duration(90000), "1d01h");
         assert_eq!(percent(1.2), "100.0%");
+    }
+
+    fn file(index: u32, path: &str, priority: FilePriority) -> FileInfo {
+        FileInfo {
+            index,
+            path_from_torrent: SwarmText::new(path),
+            size: 2048,
+            have: 1024,
+            progress: 0.5,
+            priority,
+        }
+    }
+
+    #[test]
+    fn files_text_and_json() {
+        let reply = QueryReply::Files(vec![
+            file(0, "dir/a.bin", FilePriority::Normal),
+            file(1, "b\u{7}.bin", FilePriority::Skip),
+            file(2, "c.bin", FilePriority::High),
+        ]);
+        let out = query(&reply);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "#  PRIORITY  DONE   SIZE     PATH");
+        assert_eq!(lines[1], "0  normal    50.0%  2.0 KiB  dir/a.bin");
+        assert_eq!(lines[2], "1  skip      50.0%  2.0 KiB  b.bin");
+        assert_eq!(lines[3], "2  high      50.0%  2.0 KiB  c.bin");
+        let v: serde_json::Value =
+            serde_json::from_str(&body_json(&ReplyBody::Query(reply))).unwrap();
+        assert_eq!(v["files"][1]["priority"], "skip");
+        assert_eq!(v["files"][1]["index"], 1);
+        assert_eq!(v["files"][1]["path_from_torrent"], "b.bin");
+        assert_eq!(query(&QueryReply::Files(vec![])), "no files yet");
     }
 
     #[test]

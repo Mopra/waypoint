@@ -13,13 +13,18 @@ const WP: &str = env!("CARGO_BIN_EXE_wp");
 struct Home(PathBuf);
 
 impl Home {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let dir = std::env::temp_dir().join(format!("wp-e2e-{tag}-{}-{nanos}", std::process::id()));
+    /// A fresh home with its own config: no DHT, any free port. `extra`
+    /// is more JSON fields for config.json, for example `"auto_start": false`.
+    fn new(tag: &str, extra: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wp-e2e-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let sep = if extra.is_empty() { "" } else { ", " };
+        let config = format!(r#"{{"dht": false, "listen_port": 0{sep}{extra}}}"#);
+        std::fs::write(dir.join("config.json"), config).unwrap();
         Self(dir)
     }
 
@@ -121,8 +126,7 @@ fn write_torrent(dir: &Path, name: &str) -> (PathBuf, String) {
 
 #[test]
 fn add_list_pause_resume_stop() {
-    let home = Home::new("basic");
-    std::fs::write(home.path("config.json"), br#"{"auto_start": false}"#).unwrap();
+    let home = Home::new("basic", r#""auto_start": false"#);
     let (torrent, id) = write_torrent(&home.0, "e2e.bin");
     let torrent = torrent.to_str().unwrap();
 
@@ -204,9 +208,8 @@ fn add_list_pause_resume_stop() {
     assert!(home.ok(&["stop"]).contains("not running"));
 }
 
-/// Runs wp with stdout and stderr in files, not pipes. On Windows a daemon
-/// started by wp inherits wp's inheritable handles (stable std cannot turn
-/// that off), so a pipe would stay open until the daemon exits.
+/// Runs wp with stdout in a file, not a pipe (the pipe case has its own
+/// test, `piped_output_returns_promptly_with_auto_start`).
 fn wp_via_files(home: &Home, args: &[&str]) -> (bool, String) {
     let out_path = home.path("stdout.txt");
     let out = std::fs::File::create(&out_path).unwrap();
@@ -223,7 +226,7 @@ fn wp_via_files(home: &Home, args: &[&str]) -> (bool, String) {
 
 #[test]
 fn auto_start_then_stop() {
-    let home = Home::new("auto");
+    let home = Home::new("auto", "");
     let (torrent, id) = write_torrent(&home.0, "auto.bin");
     // auto_start defaults to true: this starts a detached daemon.
     let (ok, out) = wp_via_files(&home, &["add", torrent.to_str().unwrap(), "--paused"]);
@@ -234,4 +237,341 @@ fn auto_start_then_stop() {
     wait_until(Duration::from_secs(10), || {
         home.ok(&["stop"]).contains("not running")
     });
+}
+
+/// A pipe on wp's stdout must close when wp exits, even when wp auto started
+/// a daemon that keeps running (on Windows the daemon must not inherit it).
+#[test]
+fn piped_output_returns_promptly_with_auto_start() {
+    use std::io::Read;
+    let home = Home::new("pipe", "");
+    let start = Instant::now();
+    let mut child = Command::new(WP)
+        .env("WAYPOINT_HOME", &home.0)
+        .arg("list")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let mut err = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut err).unwrap();
+    let elapsed = start.elapsed();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "no torrents");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "pipes stayed open for {elapsed:?}"
+    );
+    // The daemon is still running and still logs to its file.
+    assert!(home.ok(&["status"]).contains("torrents:"));
+    assert!(
+        std::fs::read_to_string(home.path("waypoint.log"))
+            .unwrap()
+            .contains("listening")
+    );
+}
+
+/// `wp mcp` spoken to by hand over its stdio, one JSON-RPC message per line.
+struct Mcp {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn start(home: &Home, read_only: bool) -> Self {
+        use std::io::BufRead;
+        let mut args = vec!["mcp"];
+        if read_only {
+            args.push("--read-only");
+        }
+        let mut child = Command::new(WP)
+            .env("WAYPOINT_HOME", &home.0)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut mcp = Self {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+        };
+        let init = mcp.request(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "e2e", "version": "0"}
+            }),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], "waypoint", "{init}");
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("never follow")
+        );
+        mcp.send(&serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp
+    }
+
+    fn send(&mut self, msg: &serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Sends a request and returns its response. Every stdout line must be
+    /// a JSON-RPC message.
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(30))
+                .expect("no reply from wp mcp");
+            let v: serde_json::Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("stdout line is not JSON-RPC ({e}): {line}"));
+            assert_eq!(v["jsonrpc"], "2.0", "{line}");
+            if v["id"] == id {
+                return v;
+            }
+        }
+    }
+
+    fn tool_names(&mut self) -> Vec<String> {
+        let list = self.request("tools/list", serde_json::json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        for t in tools {
+            assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        }
+        let mut names: Vec<String> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Calls a tool. `Ok(text)` or `Err(text)` for a tool error.
+    fn call(&mut self, tool: &str, args: serde_json::Value) -> Result<String, String> {
+        let v = self.request(
+            "tools/call",
+            serde_json::json!({"name": tool, "arguments": args}),
+        );
+        let result = &v["result"];
+        assert!(result.is_object(), "{tool}: {v}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if result["isError"] == true {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn json(&mut self, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        let text = self
+            .call(tool, args)
+            .unwrap_or_else(|e| panic!("{tool}: {e}"));
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn mcp_over_stdio() {
+    let home = Home::new("mcp", r#""auto_start": false"#);
+    let _daemon = home.spawn_daemon();
+    wait_until(Duration::from_secs(15), || {
+        home.wp(&["list"]).status.success()
+    });
+
+    let mut ro = Mcp::start(&home, true);
+    assert_eq!(
+        ro.tool_names(),
+        [
+            "get_settings",
+            "get_stats",
+            "get_torrent",
+            "inspect_torrent",
+            "list_files",
+            "list_peers",
+            "list_torrents",
+            "list_trackers",
+        ]
+    );
+    let unknown = ro.request(
+        "tools/call",
+        serde_json::json!({"name": "add_torrent", "arguments": {"source": "x"}}),
+    );
+    assert!(
+        unknown.get("error").is_some() || unknown["result"]["isError"] == true,
+        "{unknown}"
+    );
+    drop(ro);
+
+    let mut mcp = Mcp::start(&home, false);
+    let names = mcp.tool_names();
+    assert_eq!(names.len(), 15, "{names:?}");
+    for n in [
+        "add_torrent",
+        "pause_torrent",
+        "resume_torrent",
+        "remove_torrent",
+        "set_limits",
+        "set_file_priority",
+        "recheck_torrent",
+    ] {
+        assert!(names.iter().any(|x| x == n), "{n}");
+    }
+
+    assert_eq!(
+        mcp.json("list_torrents", serde_json::json!({}))["torrents"],
+        serde_json::json!([])
+    );
+
+    // A multi file torrent whose name holds control characters and is very long.
+    let evil = format!("evil\u{1b}]0;pwned\u{7}\u{202e}{}", "x".repeat(3000));
+    let built = TorrentBuilder::new(&evil)
+        .file(&["a.bin"], vec![1u8; 30_000])
+        .file(&["dir", "b\u{1b}[2J.bin"], vec![2u8; 20_000])
+        .announce("http://tracker.example/announce")
+        .build();
+    let id = built.info_hash.to_hex();
+    let path = home.path("evil.torrent");
+    std::fs::write(&path, &built.torrent_bytes).unwrap();
+    let path = path.to_str().unwrap();
+
+    let inspect = mcp.json("inspect_torrent", serde_json::json!({"source": path}));
+    assert_eq!(inspect["inspect"]["id"], id.as_str());
+
+    let rel = mcp.call("add_torrent", serde_json::json!({"source": "evil.torrent"}));
+    assert!(rel.unwrap_err().contains("absolute"));
+    let esc = mcp.call(
+        "add_torrent",
+        serde_json::json!({"source": path, "subdir": "../out"}),
+    );
+    assert!(esc.unwrap_err().contains("subdirectory"));
+    let added = mcp.json(
+        "add_torrent",
+        serde_json::json!({"source": path, "paused": true}),
+    );
+    assert_eq!(added["added"], id.as_str());
+
+    let detail = mcp.json("get_torrent", serde_json::json!({"id": &id[..8]}));
+    let t = &detail["torrent"];
+    assert_eq!(t["state"], "paused");
+    let name = t["name_from_torrent"].as_str().unwrap();
+    assert!(name.starts_with("evil]0;pwned"), "{name}");
+    assert!(
+        !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+        "{name:?}"
+    );
+    assert!(name.len() <= 256 && name.ends_with("..."), "{}", name.len());
+
+    let files = mcp.json("list_files", serde_json::json!({"id": &id}));
+    let files = files["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1]["path_from_torrent"], "dir/b[2J.bin");
+    assert_eq!(files[0]["priority"], "normal");
+
+    assert_eq!(
+        mcp.json(
+            "set_file_priority",
+            serde_json::json!({"id": &id, "files": [1], "priority": "skip"})
+        ),
+        "done"
+    );
+    let bad = mcp.call(
+        "set_file_priority",
+        serde_json::json!({"id": &id, "files": [2], "priority": "high"}),
+    );
+    assert!(bad.unwrap_err().contains("out of range"));
+
+    assert_eq!(
+        mcp.json("resume_torrent", serde_json::json!({"id": "all"})),
+        "done"
+    );
+    assert_eq!(
+        mcp.json("pause_torrent", serde_json::json!({"id": &id})),
+        "done"
+    );
+    assert_eq!(home.json(&["list"])["torrents"][0]["state"], "paused");
+    assert_eq!(
+        mcp.json("recheck_torrent", serde_json::json!({"id": &id})),
+        "done"
+    );
+    assert_eq!(
+        mcp.json("set_limits", serde_json::json!({"down_kib": 70})),
+        "done"
+    );
+    assert_eq!(
+        mcp.json("get_settings", serde_json::json!({}))["config"]["down_limit_kib"],
+        70
+    );
+    assert!(mcp.json("get_stats", serde_json::json!({}))["stats"]["torrents"] == 1);
+    assert!(mcp.json("list_peers", serde_json::json!({"id": &id}))["peers"].is_array());
+    assert!(mcp.json("list_trackers", serde_json::json!({"id": &id}))["trackers"].is_array());
+
+    // The delete gate: refused by default, with the message for the user.
+    let refused = mcp
+        .call(
+            "remove_torrent",
+            serde_json::json!({"id": &id, "delete_data": true}),
+        )
+        .unwrap_err();
+    assert!(
+        refused.contains("wp remove <id> --delete-data"),
+        "{refused}"
+    );
+    assert_eq!(
+        home.json(&["list"])["torrents"].as_array().unwrap().len(),
+        1
+    );
+    // An agent may not open the gate itself; only the user's CLI can.
+    home.ok(&["config", "set", "mcp_allow_delete_data", "true"]);
+    assert_eq!(
+        mcp.json(
+            "remove_torrent",
+            serde_json::json!({"id": &id, "delete_data": true})
+        ),
+        "done"
+    );
+    assert_eq!(home.ok(&["list"]).trim(), "no torrents");
+    assert!(
+        mcp.call("get_torrent", serde_json::json!({"id": &id}))
+            .is_err()
+    );
 }

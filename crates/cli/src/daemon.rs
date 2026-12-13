@@ -85,7 +85,9 @@ pub async fn connect(paths: &Paths, auto_start: bool) -> Result<Client, String> 
         }
         Err(e) => return Err(e.to_string()),
     }
-    spawn_detached(paths).map_err(|e| format!("starting the daemon: {e}"))?;
+    start_detached(paths)
+        .await
+        .map_err(|e| format!("starting the daemon: {e}"))?;
     let deadline = Instant::now() + START_WAIT;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -104,8 +106,75 @@ pub async fn connect(paths: &Paths, auto_start: bool) -> Result<Client, String> 
     }
 }
 
+/// Starts a detached daemon.
+///
+/// On Windows a process spawned by std inherits every inheritable handle of
+/// wp, including the pipe a caller reads wp's stdout from (`wp list | findstr`,
+/// or an AI client running `wp mcp`). A daemon holding that pipe keeps the
+/// reader waiting until the daemon exits. So wp asks PowerShell's
+/// `Start-Process`, which starts programs through the shell and passes no
+/// handles, to run `wp spawn-daemon`. That clean process then starts the
+/// daemon with its log file (see [`spawn_detached`]) and exits.
+#[cfg(windows)]
+async fn start_detached(paths: &Paths) -> std::io::Result<()> {
+    use std::process::Stdio;
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let exe = std::env::current_exe()?;
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "powershell.exe".into());
+    // The exe path travels in an environment variable, so no path is ever
+    // quoted inside the PowerShell command.
+    let status = tokio::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath $env:WAYPOINT_SPAWN_EXE -ArgumentList spawn-daemon -WindowStyle Hidden",
+        ])
+        .env(SPAWN_EXE_ENV, exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "powershell Start-Process failed ({status})"
+        )))
+    }
+}
+
+/// Starts a detached daemon. Unix has no handle inheritance problem: the
+/// child gets null stdio and its own process group.
+#[cfg(not(windows))]
+async fn start_detached(paths: &Paths) -> std::io::Result<()> {
+    spawn_detached(paths)
+}
+
+/// Names the wp executable for the PowerShell `Start-Process` command.
+#[cfg(windows)]
+const SPAWN_EXE_ENV: &str = "WAYPOINT_SPAWN_EXE";
+/// No console window for the child.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Starts `wp daemon` detached from this terminal, logging to `waypoint.log`.
-fn spawn_detached(paths: &Paths) -> std::io::Result<()> {
+/// `wp spawn-daemon` runs this on Windows, from a process with no inherited
+/// handles; on Unix the client calls it directly.
+pub fn spawn_detached(paths: &Paths) -> std::io::Result<()> {
     std::fs::create_dir_all(&paths.data_dir)?;
     let log_path = paths.log_file();
     let too_big = std::fs::metadata(&log_path).is_ok_and(|m| m.len() > LOG_MAX);
@@ -125,7 +194,6 @@ fn spawn_detached(paths: &Paths) -> std::io::Result<()> {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
