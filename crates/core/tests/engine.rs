@@ -222,3 +222,313 @@ async fn two_engines_encrypted_require() {
 async fn two_engines_over_utp_only() {
     transfer(Encryption::Require, OutTransport::Utp).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn require_drops_plaintext_inbound() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let built = multi("plain", 3, &[50_000], 16 * 1024);
+    let (a, _) = seeder("plain", &built, Encryption::Require).await;
+    let mut s = tokio::net::TcpStream::connect(a.addr()).await.unwrap();
+    let mut hs = vec![19u8];
+    hs.extend_from_slice(b"BitTorrent protocol");
+    hs.extend_from_slice(&[0; 8]);
+    hs.extend_from_slice(built.info_hash.as_bytes());
+    hs.extend_from_slice(b"-XX0001-abcdefghijkl");
+    s.write_all(&hs).await.unwrap();
+    let mut buf = [0u8; 68];
+    let r = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .expect("closed in time");
+    assert!(matches!(r, Ok(0) | Err(_)), "got a reply: {r:?}");
+    shutdown(a).await;
+}
+
+/// A fake peer on 127.0.0.2 that speaks plaintext and answers every request
+/// with garbage. Returns its address and a counter of served blocks.
+async fn corrupt_peer(built: &BuiltTorrent) -> (SocketAddr, std::sync::Arc<AtomicU32>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let served = std::sync::Arc::new(AtomicU32::new(0));
+    let ih = built.info_hash;
+    let pieces = built.pieces.len();
+    let counter = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if s.read_exact(&mut hs).await.is_err() || hs[0] != 19 {
+                    return;
+                }
+                let mut out = hs.to_vec();
+                out[28..48].copy_from_slice(ih.as_bytes());
+                out[48..68].copy_from_slice(b"-XX0001-corruptpeer!");
+                out[20..28].copy_from_slice(&[0; 8]);
+                let bf_len = pieces.div_ceil(8);
+                let mut bf = vec![0xffu8; bf_len];
+                let spare = bf_len * 8 - pieces;
+                if spare > 0 {
+                    *bf.last_mut().unwrap() = 0xff << spare;
+                }
+                out.extend_from_slice(&(bf_len as u32 + 1).to_be_bytes());
+                out.push(5);
+                out.extend_from_slice(&bf);
+                out.extend_from_slice(&[0, 0, 0, 1, 1]);
+                if s.write_all(&out).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len) as usize;
+                    let mut body = vec![0u8; len];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if len == 13 && body[0] == 6 {
+                        let index = &body[1..5];
+                        let begin = &body[5..9];
+                        let n = u32::from_be_bytes(body[9..13].try_into().unwrap());
+                        let mut msg = (n + 9).to_be_bytes().to_vec();
+                        msg.push(7);
+                        msg.extend_from_slice(index);
+                        msg.extend_from_slice(begin);
+                        msg.extend(std::iter::repeat_n(0xAAu8, n as usize));
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        if s.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, served)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_peer_is_banned_and_download_completes() {
+    let built = multi("corrupt", 11, &[400_000], 16 * 1024);
+    let (fake, served) = corrupt_peer(&built).await;
+    // B talks to the fake first, alone, so it gets bad pieces before the good seeder joins.
+    let b = node("corrupt-b", Encryption::Prefer).await;
+    let id = add(&b, &built, false).await;
+    b.e.send(EngineCommand::AddPeers {
+        id,
+        peers: vec![fake],
+    })
+    .await
+    .unwrap();
+    wait(&b, "the fake peer to serve and be dropped", 15, |s| {
+        served.load(Ordering::Relaxed) >= 3
+            && s.torrent(id).is_some_and(|t| t.peers.iter().all(|p| p.addr != fake))
+    })
+    .await;
+    let (a, _) = seeder("corrupt", &built, Encryption::Prefer).await;
+    connect(&b, id, &a).await;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "corrupt", &b.root(), &[]);
+    let after = served.load(Ordering::Relaxed);
+    // Banned: offered again explicitly, the fake is not used.
+    b.e.send(EngineCommand::AddPeers {
+        id,
+        peers: vec![fake],
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(served.load(Ordering::Relaxed), after);
+    assert!(b.view(id).peers.iter().all(|p| p.addr != fake));
+    shutdown(a).await;
+    shutdown(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magnet_fetches_metadata_then_downloads() {
+    let built = multi("magnet", 5, &[120_000, 90_000], 32 * 1024);
+    let (a, id) = seeder("magnet", &built, Encryption::Require).await;
+    let b = node("magnet-b", Encryption::Require).await;
+    let uri = format!(
+        "magnet:?xt=urn:btih:{}&dn=magnet&x.pe={}",
+        built.info_hash.to_hex(),
+        a.addr()
+    );
+    b.e.send(EngineCommand::Add {
+        source: LoadedSource::Magnet(magnet::parse(&uri).unwrap()),
+        subdir: None,
+        paused: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(&b.e.snapshot(), id), Some(TorrentState::FetchingMetadata));
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "magnet", &b.root(), &[]);
+    assert_eq!(b.view(id).files.len(), 2);
+    shutdown(a).await;
+    shutdown(b).await;
+}
+
+async fn pex_case(name: &str, private: bool) -> bool {
+    let mut rng = Rng::new(9);
+    let built = TorrentBuilder::new(name)
+        .piece_length(16 * 1024)
+        .file(&["a.bin"], rng.bytes(200_000))
+        .file(&["b.bin"], rng.bytes(10_000))
+        .private(private)
+        .build();
+    let (a, id) = seeder(name, &built, Encryption::Require).await;
+    // Slow A down so B is still downloading (and connected to A) when C arrives.
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(32),
+    ]))
+    .await
+    .unwrap();
+    let b = node(&format!("{name}-b"), Encryption::Require).await;
+    let c = node(&format!("{name}-c"), Encryption::Require).await;
+    add(&b, &built, true).await;
+    add(&c, &built, false).await;
+    b.e.send(EngineCommand::Resume(Selection::All)).await.unwrap();
+    connect(&b, id, &a).await;
+    wait(&b, "B connected to A", 10, |s| {
+        s.torrent(id).is_some_and(|t| !t.peers.is_empty())
+    })
+    .await;
+    connect(&c, id, &b).await;
+    let b_addr = b.addr();
+    wait(&c, "C connected to B", 10, |s| {
+        s.torrent(id)
+            .is_some_and(|t| t.peers.iter().any(|p| p.addr == b_addr))
+    })
+    .await;
+    let a_addr = a.addr();
+    let deadline = Instant::now() + Duration::from_secs(if private { 4 } else { 15 });
+    let mut found = false;
+    while Instant::now() < deadline {
+        if c.view(id).peers.iter().any(|p| p.addr == a_addr) {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    shutdown(a).await;
+    shutdown(b).await;
+    shutdown(c).await;
+    found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn third_engine_learns_seeder_through_pex() {
+    assert!(pex_case("pex", false).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_torrent_sends_no_pex() {
+    assert!(!pex_case("private", true).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skipped_file_is_not_created_and_unskip_completes_it() {
+    let built = multi("select", 21, &[100_000, 200_000, 100_000], 32 * 1024);
+    let (a, id) = seeder("select", &built, Encryption::Require).await;
+    let b = node("select-b", Encryption::Require).await;
+    add(&b, &built, true).await;
+    b.e.send(EngineCommand::SetFilePriorities {
+        id,
+        files: vec![(1, FilePriority::Skip)],
+    })
+    .await
+    .unwrap();
+    assert_eq!(b.view(id).files[1].priority, FilePriority::Skip);
+    b.e.send(EngineCommand::Resume(Selection::One(id))).await.unwrap();
+    connect(&b, id, &a).await;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    let paths = torrent_files(&built, "select", &b.root());
+    assert!(!paths[1].0.exists(), "skipped file was created");
+    check_files(&built, "select", &b.root(), &[1]);
+    b.e.send(EngineCommand::SetFilePriorities {
+        id,
+        files: vec![(1, FilePriority::Normal)],
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(&b.e.snapshot(), id), Some(TorrentState::Downloading));
+    connect(&b, id, &a).await;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "select", &b.root(), &[]);
+    shutdown(a).await;
+    shutdown(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_resumes_without_rehashing() {
+    let built = multi("restart", 31, &[1_500_000], 16 * 1024);
+    let (a, id) = seeder("restart", &built, Encryption::Require).await;
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(400),
+    ]))
+    .await
+    .unwrap();
+    let dir = temp("restart-b");
+    let b = start(&dir, settings(&dir, Encryption::Require), OutTransport::Tcp).await;
+    let b = Node { e: b, dir };
+    add(&b, &built, false).await;
+    connect(&b, id, &a).await;
+    wait(&b, "some pieces", 15, |s| {
+        s.torrent(id).is_some_and(|t| t.detail.pieces_have >= 20)
+    })
+    .await;
+    b.e.send(EngineCommand::Shutdown).await.unwrap();
+    b.e.stopped().await;
+    let saved = b.e.snapshot().torrent(id).map(|t| t.detail.pieces_have);
+    let b2 = start(&b.dir, settings(&b.dir, Encryption::Require), OutTransport::Tcp).await;
+    let first = b2.snapshot().torrent(id).cloned().expect("loaded");
+    assert_ne!(first.detail.summary.state, TorrentState::Checking);
+    assert!(Some(first.detail.pieces_have) >= saved, "{first:?} vs {saved:?}");
+    assert!(first.detail.pieces_have > 0);
+    let b2 = Node { e: b2, dir: b.dir };
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(0),
+    ]))
+    .await
+    .unwrap();
+    connect(&b2, id, &a).await;
+    wait_state(&b2, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "restart", &b2.root(), &[]);
+    shutdown(a).await;
+    shutdown(b2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_cap_holds() {
+    let cap_kib = 512u64;
+    let built = multi("cap", 41, &[3 * 1024 * 1024], 32 * 1024);
+    let (a, id) = seeder("cap", &built, Encryption::Prefer).await;
+    a.e.send(EngineCommand::ChangeSettings(vec![
+        waypoint_core::app::model::SettingChange::UpLimitKib(cap_kib as u32),
+    ]))
+    .await
+    .unwrap();
+    let b = node("cap-b", Encryption::Prefer).await;
+    add(&b, &built, false).await;
+    connect(&b, id, &a).await;
+    wait(&b, "1 MiB", 15, |s| {
+        s.torrent(id).is_some_and(|t| t.detail.summary.have >= 1024 * 1024)
+    })
+    .await;
+    let t0 = Instant::now();
+    let have0 = b.view(id).detail.summary.have;
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    let secs = t0.elapsed().as_secs_f64();
+    let rate = (built.data.len() as u64 - have0) as f64 / secs / 1024.0;
+    let cap = cap_kib as f64;
+    assert!(
+        (rate - cap).abs() <= cap * 0.15,
+        "rate {rate:.0} KiB/s, cap {cap} KiB/s"
+    );
+    shutdown(a).await;
+    shutdown(b).await;
+}

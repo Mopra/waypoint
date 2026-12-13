@@ -257,6 +257,9 @@ pub(crate) struct Torrent {
     checking: bool,
     error: Option<String>,
     ready: Option<Ready>,
+    /// Metadata of a torrent added paused, whose files are not created until
+    /// it starts (so a file skipped meanwhile never appears), with its priorities.
+    deferred: Option<(Metainfo, Vec<FilePriority>)>,
     serve: Arc<ServeState>,
     resume: Option<ResumeData>,
     buffers: HashMap<u32, Vec<u8>>,
@@ -362,6 +365,7 @@ fn open_storage(
             .flatten()
     });
     let (have, check) = match (saved, resume) {
+        _ if !any_existed => (Bitfield::new(count), None),
         (Some(bf), Some(r)) if storage.file_stats()? == r.files => (bf, None),
         (Some(bf), Some(_)) => {
             let mut missing = Bitfield::new(count);
@@ -372,7 +376,6 @@ fn open_storage(
             }
             (bf, Some(missing))
         }
-        _ if !any_existed => (Bitfield::new(count), None),
         _ => (Bitfield::new(count), Some(Bitfield::full(count))),
     };
     Ok(Opened {
@@ -432,6 +435,7 @@ impl Torrent {
             checking: false,
             error: None,
             ready: None,
+            deferred: None,
             serve: Arc::new(ServeState::default()),
             downloaded_base: resume.as_ref().map_or(0, |r| r.downloaded),
             uploaded_base: resume.as_ref().map_or(0, |r| r.uploaded),
@@ -479,7 +483,15 @@ impl Torrent {
             }
         }
         if let Some(meta) = setup.meta {
-            t.attach_metadata(meta).await;
+            let fresh = t.resume.as_ref().is_none_or(|r| r.files.is_empty());
+            if t.paused && fresh {
+                let prios = t.initial_priorities(meta.info.files.len());
+                t.deferred = Some((meta, prios));
+                t.resume_dirty = true;
+                t.save_resume().await;
+            } else {
+                t.attach_metadata(meta).await;
+            }
         }
         t.publish();
         (t, status_rx, events_rx, internal_rx)
@@ -527,14 +539,18 @@ impl Torrent {
 
     // Setup and metadata
 
+    fn initial_priorities(&self, file_count: usize) -> Vec<FilePriority> {
+        match &self.resume {
+            Some(r) if r.file_priorities.len() == file_count => r.file_priorities.clone(),
+            _ => vec![FilePriority::Normal; file_count],
+        }
+    }
+
     /// Opens storage for `meta`, deciding what to hash from the resume data.
     async fn attach_metadata(&mut self, meta: Metainfo) {
         let count = meta.info.piece_count();
         let file_count = meta.info.files.len();
-        let priorities: Vec<FilePriority> = match &self.resume {
-            Some(r) if r.file_priorities.len() == file_count => r.file_priorities.clone(),
-            _ => vec![FilePriority::Normal; file_count],
-        };
+        let priorities = self.initial_priorities(file_count);
         self.private = meta.info.private;
         self.comment = meta.comment.clone();
         self.name = meta.info.name.clone();
@@ -723,6 +739,26 @@ impl Torrent {
                 let _ = reply.send(());
             }
             TorrentCmd::Resume(reply) => {
+                if let Some((meta, prios)) = self.deferred.take() {
+                    self.paused = false;
+                    if let Some(r) = self.resume.as_mut() {
+                        r.file_priorities = prios;
+                    } else {
+                        self.resume = Some(ResumeData {
+                            info_hash: self.ih,
+                            bitfield: Vec::new(),
+                            piece_count: 0,
+                            files: Vec::new(),
+                            uploaded: 0,
+                            downloaded: 0,
+                            paused: false,
+                            subdir: self.subdir.clone(),
+                            file_priorities: prios,
+                        });
+                    }
+                    self.attach_metadata(meta).await;
+                    self.paused = true;
+                }
                 if self.paused || self.stopped_by_ratio {
                     self.paused = false;
                     self.stopped_by_ratio = false;
@@ -1760,6 +1796,16 @@ impl Torrent {
     // File priorities
 
     async fn set_priorities(&mut self, files: Vec<(usize, FilePriority)>) -> Result<(), String> {
+        if let Some((_, prios)) = self.deferred.as_mut() {
+            for (i, p) in files {
+                *prios
+                    .get_mut(i)
+                    .ok_or_else(|| format!("no file with index {i}"))? = p;
+            }
+            self.resume_dirty = true;
+            self.save_resume().await;
+            return Ok(());
+        }
         let Some(r) = self.ready.as_mut() else {
             return Err("the torrent's metadata is not known yet".into());
         };
@@ -2184,6 +2230,23 @@ impl Torrent {
             return;
         }
         self.resume_dirty = false;
+        if let Some((meta, prios)) = &self.deferred {
+            let data = ResumeData {
+                info_hash: self.ih,
+                bitfield: Bitfield::new(meta.info.piece_count()).as_bytes().to_vec(),
+                piece_count: meta.info.piece_count(),
+                files: Vec::new(),
+                uploaded: self.uploaded_base,
+                downloaded: self.downloaded_base,
+                paused: self.paused,
+                subdir: self.subdir.clone(),
+                file_priorities: prios.clone(),
+            };
+            if let Err(e) = resume::save_resume(&self.shared.data_dir, &data).await {
+                eprintln!("waypoint: saving resume data for {}: {e}", self.ih);
+            }
+            return;
+        }
         let Some(r) = self.ready.as_ref() else {
             return;
         };
@@ -2329,7 +2392,25 @@ impl Torrent {
                         r.picker.wanted_remaining_bytes(),
                     )
                 }
-                None => (0, 0, 0, 0, 0, Vec::new(), 0, 0, 0),
+                None => match &self.deferred {
+                    Some((meta, prios)) => {
+                        let info = &meta.info;
+                        let files = info
+                            .files
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| FileStatus {
+                                path: f.path.clone(),
+                                size: f.length,
+                                have: 0,
+                                priority: storage::file_priority(prios, i),
+                            })
+                            .collect();
+                        let wanted = info.piece_count();
+                        (info.total_length, info.piece_length, wanted, 0, 0, files, wanted, 0, info.total_length)
+                    }
+                    None => (0, 0, 0, 0, 0, Vec::new(), 0, 0, 0),
+                },
             };
         let trackers = self
             .trackers
