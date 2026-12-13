@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use waypoint_core::app::commands::{Command, Target};
 use waypoint_core::app::model::{SETTING_KEYS, TorrentSource, clean_text};
 use waypoint_core::app::queries::{self, Query, QueryReply};
-use waypoint_core::app::{AppError, Origin, Reply, ReplyBody, Request, RequestBody};
+use waypoint_core::app::{self, AppError, Origin, Reply, ReplyBody, Request, RequestBody};
 use waypoint_core::storage::FilePriority;
 
 use crate::config::Paths;
@@ -511,6 +511,8 @@ fn print(json: bool, reply: Result<ReplyBody, AppError>) -> Result<(), String> {
 /// A source argument; file paths are made absolute for the daemon.
 fn source_arg(arg: &str) -> Result<TorrentSource, String> {
     match TorrentSource::from_arg(arg) {
+        // Checked raw: made absolute, a network path would look local.
+        TorrentSource::File(_) if let Err(e) = app::refuse_network_path(arg) => Err(e.to_string()),
         TorrentSource::File(p) => std::path::absolute(&p)
             .map(TorrentSource::File)
             .map_err(|e| format!("{}: {e}", p.display())),

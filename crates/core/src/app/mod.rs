@@ -188,11 +188,9 @@ pub async fn load_source(source: &TorrentSource) -> Result<LoadedSource, AppErro
 /// SMB, sending the user's credentials). Pure.
 pub fn check_torrent_path(path: &str, windows: bool) -> Result<(), AppError> {
     let bad = |why: &str| AppError::Invalid(format!("torrent path {}: {why}", clean_text(path)));
+    refuse_network_path(path)?;
     let b = path.as_bytes();
     let slash = |c: u8| c == b'\\' || c == b'/';
-    if matches!(b, [a, c, ..] if slash(*a) && slash(*c)) {
-        return Err(bad("network and device paths are not allowed"));
-    }
     let ok = if windows {
         matches!(b, [l, b':', s, ..] if l.is_ascii_alphabetic() && slash(*s))
     } else {
@@ -207,6 +205,21 @@ pub fn check_torrent_path(path: &str, windows: bool) -> Result<(), AppError> {
     } else {
         Err(bad("must be absolute, starting with /"))
     }
+}
+
+/// Refuses a path that starts with two slashes of either kind (`\\host\share`,
+/// `//host/share`, `\\?\`, `\\.\`): a network or device path. Adapters call it
+/// on the raw argument, before making a path absolute, since joining such a
+/// path to a working directory hides it. Pure.
+pub fn refuse_network_path(path: &str) -> Result<(), AppError> {
+    let slash = |c: u8| c == b'\\' || c == b'/';
+    if matches!(path.as_bytes(), [a, c, ..] if slash(*a) && slash(*c)) {
+        return Err(AppError::Invalid(format!(
+            "torrent path {}: network and device paths are not allowed",
+            clean_text(path)
+        )));
+    }
+    Ok(())
 }
 
 /// A download root may not contain waypoint's own directories, nor lie
@@ -231,19 +244,37 @@ pub fn check_download_root(root: &Path, protected: &[PathBuf]) -> Result<(), App
 /// Resolves symlinks when the path exists, else drops `.` and folds `..`.
 /// Lower case on Windows, where paths ignore case.
 fn normalise(p: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other),
+    let mut lexical = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
             }
+            other => lexical.push(other),
         }
-        out
-    });
+    }
+    // Resolve the nearest existing ancestor (symlinks such as macOS /var,
+    // Windows 8.3 short names) and put the missing tail back on.
+    let mut existing = lexical.clone();
+    let mut tail = Vec::new();
+    let resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            let mut out = real;
+            out.extend(tail.iter().rev());
+            break out;
+        }
+        match (
+            existing.file_name().map(ToOwned::to_owned),
+            existing.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => break lexical,
+        }
+    };
     if cfg!(windows) {
         let s = resolved.to_string_lossy();
         // canonicalize gives \\?\C:\..., plain paths give C:\...
@@ -373,5 +404,58 @@ mod tests {
             let upper = PathBuf::from(data.to_string_lossy().to_uppercase());
             assert!(check_download_root(&upper, &protected).is_err());
         }
+    }
+
+    /// The same directory under another name (a symlink, a Windows 8.3
+    /// short name) is caught, also for a root that does not exist yet.
+    #[test]
+    fn download_root_check_sees_through_aliases() {
+        let base = std::env::temp_dir().join(format!(
+            "wp-root-alias-long-directory-name-{}",
+            std::process::id()
+        ));
+        let home = base.join("home-directory-long-name");
+        std::fs::create_dir_all(&home).unwrap();
+        let protected = [home.clone()];
+        // A missing tail under an existing ancestor.
+        assert!(check_download_root(&home.join("no").join("such"), &protected).is_err());
+        let alias: Option<PathBuf> = alias_of(&home);
+        if let Some(alias) = alias {
+            assert_ne!(alias, home);
+            for root in [
+                alias.clone(),
+                alias.join("dl"),
+                alias.join("dl").join("deeper"),
+            ] {
+                assert!(check_download_root(&root, &protected).is_err(), "{root:?}");
+            }
+            assert!(check_download_root(&home.join("dl"), &[alias]).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Another name for `dir`: a symlink on unix, the 8.3 short name on
+    /// Windows (`None` when the volume has short names turned off).
+    #[cfg(unix)]
+    fn alias_of(dir: &Path) -> Option<PathBuf> {
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+        Some(link)
+    }
+
+    #[cfg(windows)]
+    fn alias_of(dir: &Path) -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                dir.display()
+            ))
+            .output()
+            .ok()?;
+        let short = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success() && !short.is_empty() && Path::new(&short) != dir)
+            .then(|| PathBuf::from(short))
     }
 }

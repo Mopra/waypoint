@@ -675,8 +675,19 @@ fn config_and_limit_output() {
     }
 
     // Network paths are refused before anything is opened.
-    let err = home.fails(&["add", r"\\192.0.2.1\share\a.torrent"]);
-    assert!(err.contains("network"), "{err}");
+    let mut network = vec!["//192.0.2.1/share/a.torrent"];
+    if cfg!(windows) {
+        network.extend([
+            r"\\192.0.2.1\share\a.torrent",
+            r"\\?\UNC\192.0.2.1\s\a.torrent",
+        ]);
+    }
+    for path in network {
+        for cmd in ["add", "inspect"] {
+            let err = home.fails(&[cmd, path]);
+            assert!(err.contains("network"), "{cmd} {path}: {err}");
+        }
+    }
 
     // `wp limit` alone shows the limits.
     home.ok(&["limit", "--down", "50"]);
