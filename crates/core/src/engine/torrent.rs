@@ -301,6 +301,14 @@ pub(crate) struct Torrent {
     /// Metadata of a torrent added paused, whose files are not created until
     /// it starts (so a file skipped meanwhile never appears), with its priorities.
     deferred: Option<(Metainfo, Vec<FilePriority>)>,
+    /// Metadata whose storage failed to open: retried by Resume or Recheck.
+    failed_meta: Option<Arc<Metainfo>>,
+    /// The running full or partial hash check, aborted by Pause and Remove.
+    check_task: Option<tokio::task::JoinHandle<()>>,
+    /// A check stopped by Pause, run again on Resume (`None` inside: every piece).
+    check_again: Option<Option<Bitfield>>,
+    /// The running DHT lookup, aborted by Pause and Remove.
+    dht_task: Option<tokio::task::JoinHandle<()>>,
     serve: Arc<ServeState>,
     resume: Option<ResumeData>,
     buffers: HashMap<u32, PieceBuf>,
@@ -532,6 +540,10 @@ impl Torrent {
             error: None,
             ready: None,
             deferred: None,
+            failed_meta: None,
+            check_task: None,
+            check_again: None,
+            dht_task: None,
             serve: Arc::new(ServeState::default()),
             downloaded_base: resume.as_ref().map_or(0, |r| r.downloaded),
             uploaded_base: resume.as_ref().map_or(0, |r| r.uploaded),
@@ -589,7 +601,7 @@ impl Torrent {
                 t.resume_dirty = true;
                 t.save_resume().await;
             } else {
-                t.attach_metadata(meta).await;
+                t.attach_metadata(Arc::new(meta)).await;
             }
         }
         t.publish();
@@ -646,14 +658,12 @@ impl Torrent {
     }
 
     /// Opens storage for `meta`, deciding what to hash from the resume data.
-    async fn attach_metadata(&mut self, meta: Metainfo) {
-        let count = meta.info.piece_count();
+    async fn attach_metadata(&mut self, meta: Arc<Metainfo>) {
         let file_count = meta.info.files.len();
         let priorities = self.initial_priorities(file_count);
         self.private = meta.info.private;
         self.comment = meta.comment.clone();
         self.name = meta.info.name.clone();
-        let meta = Arc::new(meta);
         let (m, sp, sub, pr, rd) = (
             Arc::clone(&meta),
             self.save_path.clone(),
@@ -665,23 +675,16 @@ impl Torrent {
             open_storage(&sp, sub.as_deref(), &m, &pr, rd.as_ref())
         })
         .await;
-        let opened = match opened {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                self.error = Some(format!("opening files: {e}"));
-                return;
-            }
+        let opened = match opened.map_err(io::Error::other).and_then(|r| r) {
+            Ok(o) => o,
             Err(e) => {
                 self.error = Some(format!("opening files: {e}"));
+                self.failed_meta = Some(meta);
                 return;
             }
         };
-        let picker = Picker::new(
-            count,
-            meta.info.piece_length,
-            meta.info.total_length,
-            &opened.have,
-        );
+        // Built for real by rebuild_picker below, once priorities are in place.
+        let picker = Picker::new(0, 0, 0, &Bitfield::new(0));
         *self
             .serve
             .storage
@@ -695,7 +698,7 @@ impl Torrent {
             file_have: Vec::new(),
             wanted_bytes: 0,
         };
-        apply_priorities(&mut ready);
+        rebuild_picker(&mut ready, &opened.have);
         self.ready = Some(ready);
         self.refresh_have();
         if let Some(check) = opened.check {
@@ -739,14 +742,29 @@ impl Torrent {
         let storage = Arc::clone(&r.storage);
         let hashes = Arc::new(r.meta.info.pieces.clone());
         let tx = self.internal_tx.clone();
-        tokio::spawn(async move {
+        self.check_again = Some(only.clone());
+        self.check_task = Some(tokio::spawn(async move {
             let res = verify_all(storage, hashes, only).await;
             let _ = tx.send(Internal::Checked(res));
-        });
+        }));
+    }
+
+    /// Stops background work (a hash check, a DHT lookup) on Pause or Remove.
+    fn abort_tasks(&mut self) {
+        if let Some(t) = self.check_task.take() {
+            t.abort();
+            self.checking = false;
+        }
+        if let Some(t) = self.dht_task.take() {
+            t.abort();
+            self.dht_running = false;
+        }
     }
 
     fn on_checked(&mut self, res: io::Result<Bitfield>) {
         self.checking = false;
+        self.check_task = None;
+        self.check_again = None;
         let found = match res {
             Ok(bf) => bf,
             Err(e) => {
@@ -757,18 +775,15 @@ impl Torrent {
         let Some(r) = self.ready.as_mut() else {
             return;
         };
-        let count = r.meta.info.piece_count();
         let mut have = r.picker.have().clone();
         for i in found.iter_set() {
-            have.set(i);
+            if !have.has(i) {
+                have.set(i);
+                // Peers learn about pieces found on disk like any other.
+                self.pending_haves.push(i);
+            }
         }
-        r.picker = Picker::new(
-            count,
-            r.meta.info.piece_length,
-            r.meta.info.total_length,
-            &have,
-        );
-        apply_priorities(r);
+        rebuild_picker(r, &have);
         for (k, p) in &self.peers {
             if let Some(bf) = &p.bitfield {
                 r.picker.peer_bitfield(*k, bf);
@@ -780,12 +795,23 @@ impl Torrent {
         self.drop_all_buffers();
         self.refresh_have();
         self.resume_dirty = true;
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in keys {
-            self.update_interest(k);
-        }
+        self.update_interest_all(false);
         if self.is_complete() {
             self.on_complete(false);
+        }
+    }
+
+    /// Re-evaluates our interest in every peer (only those we are interested
+    /// in, with `only_interested`, when interest can only drop).
+    fn update_interest_all(&mut self, only_interested: bool) {
+        let keys: Vec<PeerKey> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !only_interested || p.am_interested)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            self.update_interest(k);
         }
     }
 
@@ -908,6 +934,7 @@ impl Torrent {
             TorrentCmd::Pause(reply) => {
                 if !self.paused {
                     self.paused = true;
+                    self.abort_tasks();
                     self.stop_activity();
                     self.resume_dirty = true;
                     self.save_resume().await;
@@ -923,8 +950,14 @@ impl Torrent {
                     } else {
                         self.resume = Some(self.resume_data(Vec::new(), 0, Vec::new(), prios));
                     }
-                    self.attach_metadata(meta).await;
+                    self.attach_metadata(Arc::new(meta)).await;
                     self.paused = true;
+                }
+                self.retry_after_error().await;
+                if let Some(only) = self.check_again.take()
+                    && self.check_task.is_none()
+                {
+                    self.start_check(only);
                 }
                 if self.paused || self.stopped_by_ratio {
                     self.paused = false;
@@ -942,17 +975,12 @@ impl Torrent {
                 let _ = reply.send(());
             }
             TorrentCmd::Recheck(reply) => {
+                self.retry_after_error().await;
                 if self.ready.is_some() && !self.checking {
                     self.drop_all_buffers();
                     if let Some(r) = self.ready.as_mut() {
                         let count = r.meta.info.piece_count();
-                        r.picker = Picker::new(
-                            count,
-                            r.meta.info.piece_length,
-                            r.meta.info.total_length,
-                            &Bitfield::new(count),
-                        );
-                        apply_priorities(r);
+                        rebuild_picker(r, &Bitfield::new(count));
                     }
                     self.refresh_have();
                     self.start_check(None);
@@ -987,6 +1015,7 @@ impl Torrent {
             }
             TorrentCmd::Inbound(est, slot) => self.accept(*est, slot),
             TorrentCmd::Remove { delete_data, reply } => {
+                self.abort_tasks();
                 self.close_all();
                 self.announce_stopped();
                 self.wait_hashing(internal).await;
@@ -1008,7 +1037,21 @@ impl Torrent {
         false
     }
 
+    /// Resume and Recheck clear an error and try again what failed: opening
+    /// the files, or the disk write that stopped the torrent.
+    async fn retry_after_error(&mut self) {
+        if self.error.take().is_none() {
+            return;
+        }
+        if self.ready.is_none()
+            && let Some(meta) = self.failed_meta.take()
+        {
+            self.attach_metadata(meta).await;
+        }
+    }
+
     async fn shutdown(&mut self, internal: &mut mpsc::UnboundedReceiver<Internal>) {
+        self.abort_tasks();
         self.close_all();
         self.wait_hashing(internal).await;
         self.drop_all_buffers();
@@ -1750,15 +1793,7 @@ impl Torrent {
         self.resume_dirty = true;
         let complete = r.picker.is_complete();
         // Drop interest in peers that have nothing more for us.
-        let keys: Vec<PeerKey> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| p.am_interested)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in keys {
-            self.update_interest(k);
-        }
+        self.update_interest_all(true);
         if complete {
             self.on_complete(true);
         }
@@ -2061,7 +2096,7 @@ impl Torrent {
             eprintln!("waypoint: saving torrent {}: {e}", self.ih);
         }
         self.magnet = None;
-        self.attach_metadata(meta).await;
+        self.attach_metadata(Arc::new(meta)).await;
         // A private flag in the metadata switches PEX and DHT off from now on.
         if self.private {
             self.dht_running = false;
@@ -2181,10 +2216,7 @@ impl Torrent {
         self.send_cancels(cancels);
         self.resume_dirty = true;
         let complete = self.is_complete();
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in keys {
-            self.update_interest(k);
-        }
+        self.update_interest_all(false);
         if complete && !was_complete {
             self.on_complete(true);
         }
@@ -2221,6 +2253,7 @@ impl Torrent {
                 self.connect_more();
             }
             Internal::DhtDone => {
+                self.dht_task = None;
                 self.dht_running = false;
                 self.next_dht_ms = self.now() + DHT_INTERVAL_MS;
             }
@@ -2381,7 +2414,7 @@ impl Torrent {
         let ih = self.ih;
         let port = self.shared.listen_port;
         let tx = self.internal_tx.clone();
-        tokio::spawn(async move {
+        self.dht_task = Some(tokio::spawn(async move {
             let mut rx = dht.get_peers(ih).await;
             let mut batch = Vec::new();
             let mut taken = 0usize;
@@ -2408,7 +2441,7 @@ impl Torrent {
             }
             dht.announce(ih, port).await;
             let _ = tx.send(Internal::DhtDone);
-        });
+        }));
     }
 
     // Timers
@@ -2825,6 +2858,19 @@ impl Torrent {
         };
         self.status_tx.send_replace(Arc::new(status));
     }
+}
+
+/// A fresh picker for `have`, with the piece priorities from the file
+/// priorities. Peers must be registered again by the caller.
+fn rebuild_picker(r: &mut Ready, have: &Bitfield) {
+    let info = &r.meta.info;
+    r.picker = Picker::new(
+        info.piece_count(),
+        info.piece_length,
+        info.total_length,
+        have,
+    );
+    apply_priorities(r);
 }
 
 /// Builds the picker's piece priorities from the file priorities and returns

@@ -759,3 +759,25 @@ async fn metadata_liar_does_not_stall_a_magnet() {
     shutdown(a).await;
     shutdown(b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_clears_an_error_and_retries() {
+    let built = multi("blocked", 17, &[50_000, 20_000], 16 * 1024);
+    let b = node("blocked", Encryption::Require).await;
+    // A plain file where the torrent's folder must go: opening storage fails.
+    std::fs::create_dir_all(b.root()).unwrap();
+    let blocker = b.root().join("blocked");
+    std::fs::write(&blocker, b"in the way").unwrap();
+    let id = add(&b, &built, false).await;
+    assert_eq!(state(&b.e.snapshot(), id), Some(TorrentState::Error));
+    assert!(b.view(id).detail.error.is_some());
+    std::fs::remove_file(&blocker).unwrap();
+    b.e.send(EngineCommand::Resume(Selection::One(id)))
+        .await
+        .unwrap();
+    let view = b.view(id);
+    assert_eq!(view.detail.summary.state, TorrentState::Downloading);
+    assert!(view.detail.error.is_none());
+    assert!(torrent_files(&built, "blocked", &b.root())[0].0.exists());
+    shutdown(b).await;
+}
