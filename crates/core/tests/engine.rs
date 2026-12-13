@@ -953,3 +953,51 @@ async fn unusable_bind_device_says_why_and_connects_nothing() {
     );
     shutdown(b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_mode_lists_skipped_trackers_with_the_reason() {
+    let mut rng = Rng::new(31);
+    let built = TorrentBuilder::new("strict")
+        .piece_length(16 * 1024)
+        .file(&["a.bin"], rng.bytes(20_000))
+        .file(&["b.bin"], rng.bytes(1_000))
+        .announce("http://tracker.invalid/announce")
+        .build();
+    let b = node_with(
+        "strict",
+        |s| s.privacy = waypoint_core::app::model::Privacy::Strict,
+        OutTransport::Tcp,
+    )
+    .await;
+    let id = add(&b, &built, false).await;
+    let view = b.view(id);
+    assert_eq!(view.trackers.len(), 1, "{:?}", view.trackers);
+    let t = &view.trackers[0];
+    assert_eq!(t.status, "skipped");
+    let why = t
+        .message_from_tracker
+        .as_ref()
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert!(why.contains("strict privacy"), "{why}");
+    let reason = view.detail.no_peers_reason.unwrap_or_default();
+    assert!(
+        reason.contains("1 tracker skipped by strict mode"),
+        "{reason}"
+    );
+    shutdown(b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_seed_only_hints_at_reachability() {
+    let built = multi("lone", 37, &[30_000], 16 * 1024);
+    let (a, id) = seeder("lone", &built, Encryption::Require).await;
+    let reason = a.view(id).detail.no_peers_reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("no incoming connections yet"),
+        "{reason}"
+    );
+    assert!(!reason.contains("failed"), "{reason}");
+    shutdown(a).await;
+}

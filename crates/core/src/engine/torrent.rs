@@ -343,6 +343,8 @@ pub(crate) struct Torrent {
     meta_solo_mode: bool,
     meta_solo: Option<PeerKey>,
     trackers: Vec<TrackerState>,
+    /// Trackers of the torrent that are not used: URL, tier, why.
+    skipped_trackers: Vec<(String, u32, &'static str)>,
     announcing: bool,
     /// Counts announce rounds; results of an older round (from before a
     /// pause or resume) are ignored.
@@ -599,6 +601,7 @@ impl Torrent {
             meta_solo_mode: false,
             meta_solo: None,
             trackers: Vec::new(),
+            skipped_trackers: Vec::new(),
             announcing: false,
             announce_round: 0,
             next_announce_ms: 0,
@@ -2396,6 +2399,23 @@ impl Torrent {
             }
         }
         self.trackers = next;
+        // Trackers left out, listed with the reason so status explains them.
+        let mut skipped = Vec::new();
+        for (n, tier) in self.tiers.iter().enumerate() {
+            for url in tier {
+                let url = url.trim();
+                if self.trackers.iter().any(|t| t.url == url)
+                    || skipped
+                        .iter()
+                        .any(|(u, _, _): &(String, u32, &str)| u == url)
+                {
+                    continue;
+                }
+                let why = skip_reason(tracker::tracker_kind(url), strict, proxy);
+                skipped.push((url.to_string(), u32::try_from(n).unwrap_or(u32::MAX), why));
+            }
+        }
+        self.skipped_trackers = skipped;
     }
 
     fn announce_request(&self, event: Event) -> AnnounceRequest {
@@ -2739,6 +2759,17 @@ impl Torrent {
         if !self.peers.is_empty() || !self.active() {
             return None;
         }
+        if self.is_complete() && self.shared.net_error.is_none() {
+            // Seeding with nobody to serve is normal. The one thing worth
+            // saying: nobody has ever reached us, which hints at the port.
+            if self.shared.incoming_seen.load(Ordering::Relaxed) || self.shared.listen_port == 0 {
+                return None;
+            }
+            return Some(format!(
+                "no incoming connections yet: port {} may not be reachable from the internet                  (waypoint does not open ports with UPnP)",
+                self.shared.listen_port
+            ));
+        }
         let (strict, proxy) = self.shared.privacy_flags();
         let all: Vec<&String> = self.tiers.iter().flatten().collect();
         let mut reasons = Vec::new();
@@ -2892,7 +2923,7 @@ impl Torrent {
                 None => (0, 0, 0, 0, 0, Vec::new(), 0, 0, 0),
             },
         };
-        let trackers = self
+        let mut trackers: Vec<TrackerStatus> = self
             .trackers
             .iter()
             .map(|t| TrackerStatus {
@@ -2907,7 +2938,20 @@ impl Torrent {
                     .then(|| self.next_announce_ms.saturating_sub(now)),
             })
             .collect();
-        let _ = self.ready.as_ref().map(|r| r.wanted_bytes);
+        trackers.extend(
+            self.skipped_trackers
+                .iter()
+                .map(|(url, tier, why)| TrackerStatus {
+                    url: url.clone(),
+                    tier: *tier,
+                    status: "skipped".into(),
+                    message: Some((*why).to_string()),
+                    seeders: None,
+                    leechers: None,
+                    peers: 0,
+                    next_announce_ms: None,
+                }),
+        );
         let status = TorrentStatus {
             info_hash: self.ih,
             name: self.name.clone(),
@@ -2991,6 +3035,19 @@ fn swarm_addr_ok(addr: &SocketAddr, bind: Option<IpAddr>) -> bool {
         return same_kind(link_local);
     }
     true
+}
+
+/// Why a tracker of the torrent is not used.
+fn skip_reason(kind: Option<TrackerKind>, strict: bool, proxy: bool) -> &'static str {
+    match kind {
+        None => "skipped: not an http, https or udp tracker URL",
+        Some(TrackerKind::Https) => "skipped: listed twice",
+        Some(_) if strict => "skipped: strict privacy allows HTTPS trackers only",
+        Some(TrackerKind::Udp) if proxy => {
+            "skipped: UDP trackers are disabled while a proxy is set"
+        }
+        Some(_) => "skipped: listed twice",
+    }
 }
 
 fn backoff(failures: u32) -> u64 {

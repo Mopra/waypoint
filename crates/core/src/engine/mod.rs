@@ -328,6 +328,8 @@ pub(crate) struct Shared {
     /// Why the network cannot be used at all (a bind address or device that
     /// could not be bound at start), shown with every torrent.
     pub(crate) net_error: Option<String>,
+    /// Some peer reached us this session (the listen port is reachable).
+    pub(crate) incoming_seen: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -507,6 +509,15 @@ impl Shared {
     }
 }
 
+/// A path rebuilt from its components, so it uses this OS's separator
+/// throughout (a root typed as `C:/x` joined with a subdirectory would
+/// otherwise show as `C:/x\sub`) and has no `.` components.
+fn clean_path(p: &Path) -> PathBuf {
+    p.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
 /// A path as compared for claims: case folded where the file system usually
 /// ignores case (Windows, macOS).
 fn path_key(p: &Path) -> String {
@@ -639,6 +650,7 @@ impl Session {
             registry: RwLock::new(HashMap::new()),
             failures: Mutex::new(BTreeMap::new()),
             net_error,
+            incoming_seen: std::sync::atomic::AtomicBool::new(false),
         });
         if let Some(tcp) = listener {
             // A uTP only engine takes no TCP at all, in either direction. The
@@ -668,9 +680,9 @@ impl Session {
                 resume.as_ref().and_then(|r| r.save_path.as_deref()),
                 &subdir,
             ) {
-                (Some(p), _) => PathBuf::from(p),
-                (None, Some(s)) => root.join(s),
-                (None, None) => root.clone(),
+                (Some(p), _) => clean_path(Path::new(p)),
+                (None, Some(s)) => clean_path(&root.join(s)),
+                (None, None) => clean_path(&root),
             };
             let paused = resume.as_ref().is_some_and(|r| r.paused);
             let (meta, magnet) = match stored.source {
@@ -868,6 +880,7 @@ impl Session {
         if let Some(sub) = &subdir {
             save_path.push(sub);
         }
+        let save_path = clean_path(&save_path);
         let data_dir = self.shared.data_dir.clone();
         let ih = id.info_hash();
         let fail = |e: io::Error| EngineError::Failed(format!("saving the torrent: {e}"));
@@ -1124,6 +1137,16 @@ mod tests {
             dht: false,
             bind_address: Some("127.0.0.1".parse().unwrap()),
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn clean_path_uses_one_separator() {
+        let p = clean_path(Path::new("a/./b"));
+        assert_eq!(p, Path::new("a").join("b"));
+        if cfg!(windows) {
+            let mixed = Path::new("C:/dl").join("movies");
+            assert_eq!(clean_path(&mixed).to_string_lossy(), r"C:\dl\movies");
         }
     }
 

@@ -132,6 +132,9 @@ fn handle(
         };
         match conn::inbound(stream, addr, transport, known, ours, shared.policy()).await {
             Ok(est) => {
+                shared
+                    .incoming_seen
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(tx) = shared.torrent_sender(&est.info_hash) {
                     let _ = tx.try_send(TorrentCmd::Inbound(Box::new(est), slot));
                 }

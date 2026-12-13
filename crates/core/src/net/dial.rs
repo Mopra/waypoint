@@ -248,14 +248,52 @@ pub async fn tcp_host(host: &str, port: u16, cfg: &NetConfig) -> io::Result<TcpS
 }
 
 async fn tcp_host_direct(host: &str, port: u16, cfg: &NetConfig) -> io::Result<TcpStream> {
-    let mut last = None;
+    let mut failed = Vec::new();
     for addr in resolve_direct(host, port, cfg).await? {
         match tcp_direct(addr, cfg).await {
             Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
+            Err(e) => failed.push((addr, e)),
         }
     }
-    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+    Err(combine_errors(failed))
+}
+
+/// One error for a host whose addresses all failed. With one address it is
+/// that error. With several it names the most useful error per address
+/// family, for example `IPv4: connect to 1.2.3.4:80 timed out; IPv6: network
+/// unreachable`. Its kind comes from the most telling error: a timeout or a
+/// refusal says more than an unreachable IPv6 route on a host without IPv6.
+fn combine_errors(failed: Vec<(SocketAddr, io::Error)>) -> io::Error {
+    fn rank(e: &io::Error) -> u8 {
+        match e.kind() {
+            io::ErrorKind::TimedOut => 3,
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => 2,
+            io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable => 0,
+            _ => 1,
+        }
+    }
+    let mut v4: Option<(SocketAddr, io::Error)> = None;
+    let mut v6: Option<(SocketAddr, io::Error)> = None;
+    for (addr, e) in failed {
+        let slot = if addr.is_ipv4() { &mut v4 } else { &mut v6 };
+        if slot.as_ref().is_none_or(|(_, old)| rank(&e) > rank(old)) {
+            *slot = Some((addr, e));
+        }
+    }
+    match (v4, v6) {
+        (None, None) => io::Error::new(io::ErrorKind::NotFound, "no address"),
+        (Some((_, e)), None) | (None, Some((_, e))) => e,
+        (Some((a4, e4)), Some((a6, e6))) => {
+            let kind = if rank(&e6) > rank(&e4) {
+                e6.kind()
+            } else {
+                e4.kind()
+            };
+            io::Error::new(kind, format!("IPv4 {a4}: {e4}; IPv6 {a6}: {e6}"))
+        }
+    }
 }
 
 /// Binds a UDP socket on `port` (0 = any), to `cfg.bind_address` when set,
@@ -302,6 +340,36 @@ pub async fn udp_family(cfg: &NetConfig, port: u16, ipv6: bool) -> io::Result<Ud
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn errors_are_reported_per_family() {
+        let e = |k: io::ErrorKind, m: &str| io::Error::new(k, m.to_string());
+        let v4: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let both = combine_errors(vec![
+            (v4, e(io::ErrorKind::TimedOut, "timed out")),
+            (
+                v6,
+                e(io::ErrorKind::NetworkUnreachable, "network unreachable"),
+            ),
+        ]);
+        assert_eq!(both.kind(), io::ErrorKind::TimedOut);
+        let text = both.to_string();
+        assert!(text.contains("IPv4 192.0.2.1:80: timed out"), "{text}");
+        assert!(
+            text.contains("IPv6 [2001:db8::1]:80: network unreachable"),
+            "{text}"
+        );
+        let one = combine_errors(vec![(v4, e(io::ErrorKind::ConnectionRefused, "refused"))]);
+        assert_eq!(one.kind(), io::ErrorKind::ConnectionRefused);
+        // Within a family the more telling error is kept.
+        let v4b: SocketAddr = "192.0.2.2:80".parse().unwrap();
+        let kept = combine_errors(vec![
+            (v4, e(io::ErrorKind::HostUnreachable, "unreachable")),
+            (v4b, e(io::ErrorKind::TimedOut, "timed out")),
+        ]);
+        assert_eq!(kept.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn net_config_carries_the_bind_device() {
