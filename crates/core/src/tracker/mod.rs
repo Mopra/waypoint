@@ -358,15 +358,12 @@ impl PeerSet {
         if !bytes.len().is_multiple_of(6) {
             return Err(TrackerError::Invalid("peers"));
         }
-        for chunk in bytes.chunks_exact(6) {
-            if let Ok(arr) = <[u8; 6]>::try_from(chunk) {
-                let [a, b, c, d, p1, p2] = arr;
-                let ip = Ipv4Addr::new(a, b, c, d);
-                self.push(SocketAddr::new(
-                    IpAddr::V4(ip),
-                    u16::from_be_bytes([p1, p2]),
-                ));
-            }
+        for &[a, b, c, d, p1, p2] in bytes.as_chunks::<6>().0 {
+            let ip = Ipv4Addr::new(a, b, c, d);
+            self.push(SocketAddr::new(
+                IpAddr::V4(ip),
+                u16::from_be_bytes([p1, p2]),
+            ));
         }
         Ok(())
     }
@@ -375,7 +372,7 @@ impl PeerSet {
         if !bytes.len().is_multiple_of(18) {
             return Err(TrackerError::Invalid("peers6"));
         }
-        for chunk in bytes.chunks_exact(18) {
+        for chunk in bytes.as_chunks::<18>().0 {
             let (ip, port) = chunk.split_at(16);
             if let (Ok(ip), Ok(port)) = (<[u8; 16]>::try_from(ip), <[u8; 2]>::try_from(port)) {
                 let ip = Ipv6Addr::from(ip);

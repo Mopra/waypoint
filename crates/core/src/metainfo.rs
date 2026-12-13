@@ -252,10 +252,7 @@ fn parse_info(value: &Value) -> Result<Info, MetainfoError> {
     if pieces_raw.len() % 20 != 0 {
         return Err(MetainfoError::BadPiecesLength(pieces_raw.len()));
     }
-    let pieces: Vec<[u8; 20]> = pieces_raw
-        .chunks_exact(20)
-        .filter_map(|c| <[u8; 20]>::try_from(c).ok())
-        .collect();
+    let pieces: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
 
     let (files, multi_file) = match (info.get(&b"files"[..]), info.get(&b"length"[..])) {
         (Some(_), Some(_)) => {

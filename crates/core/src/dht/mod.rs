@@ -1694,8 +1694,8 @@ mod tests {
         assert_eq!(
             r.values,
             Some(vec![
-                v4(b'a', b'x', b'j', b'e', u16::from_be_bytes([b'.', b'u'])),
-                v4(b'i', b'd', b'h', b't', u16::from_be_bytes([b'n', b'm'])),
+                v4(b'a', b'x', b'j', b'e', u16::from_be_bytes(*b".u")),
+                v4(b'i', b'd', b'h', b't', u16::from_be_bytes(*b"nm")),
             ])
         );
 
