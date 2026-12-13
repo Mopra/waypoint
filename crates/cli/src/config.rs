@@ -50,6 +50,11 @@ impl Paths {
         self.data_dir.join("ipc.token")
     }
 
+    /// `daemon.lock`, held exclusively by the running daemon.
+    pub fn lock_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.lock")
+    }
+
     /// `waypoint.log`, where a detached daemon writes.
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("waypoint.log")

@@ -575,3 +575,117 @@ fn mcp_over_stdio() {
             .is_err()
     );
 }
+
+/// The daemon lock: while another process holds `daemon.lock`, `wp daemon`
+/// refuses to start and never touches the token or the endpoint.
+#[test]
+fn daemon_lock_is_exclusive() {
+    let home = Home::new("lock", r#""auto_start": false"#);
+    std::fs::write(home.path("ipc.token"), "kept").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.path("daemon.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    assert!(home.fails(&["daemon"]).contains("already running"));
+    assert_eq!(
+        std::fs::read_to_string(home.path("ipc.token")).unwrap(),
+        "kept"
+    );
+    drop(held);
+    let mut daemon = home.spawn_daemon();
+    wait_until(Duration::from_secs(15), || {
+        home.wp(&["list"]).status.success()
+    });
+    assert!(home.fails(&["daemon"]).contains("already running"));
+    home.ok(&["stop"]);
+    assert!(daemon.wait_exit(Duration::from_secs(10)));
+}
+
+/// A stale token from an earlier daemon is never used: clients that race
+/// the daemon's start either find no daemon or get in with the new token.
+#[test]
+fn no_stale_token_at_start() {
+    let home = Home::new("token", r#""auto_start": false"#);
+    std::fs::write(home.path("ipc.token"), "0".repeat(64)).unwrap();
+    let _daemon = home.spawn_daemon();
+    let start = Instant::now();
+    loop {
+        let out = home.wp(&["list"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("token"), "{err}");
+        if out.status.success() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{err}");
+    }
+}
+
+#[test]
+fn config_and_limit_output() {
+    let home = Home::new("cfg", r#""auto_start": false"#);
+    let _daemon = home.spawn_daemon();
+    wait_until(Duration::from_secs(15), || {
+        home.wp(&["list"]).status.success()
+    });
+
+    // Settings read at start say so.
+    let out = home.ok(&["config", "set", "listen_port", "7001"]);
+    assert!(out.starts_with("ok\n") && out.contains("restart"), "{out}");
+    assert_eq!(home.ok(&["config", "set", "seed_ratio", "2"]).trim(), "ok");
+    let out = home.wp(&["--json", "config", "set", "transport", "tcp"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"done\"");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+
+    // JSON values keep their type.
+    let v = home.json(&["config", "get", "listen_port"]);
+    assert_eq!(v["listen_port"], 7001);
+    assert_eq!(home.json(&["config", "get", "dht"])["dht"], false);
+    assert_eq!(
+        home.json(&["config", "get", "proxy"])["proxy"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        home.json(&["config", "get", "mcp.allow_delete_data"])["mcp_allow_delete_data"],
+        false
+    );
+    assert_eq!(home.ok(&["config", "get", "listen_port"]).trim(), "7001");
+
+    // Unknown keys fail the same way for get and set.
+    let set_err = home.fails(&["config", "set", "nope", "1"]);
+    let get_err = home.fails(&["config", "get", "nope"]);
+    assert!(
+        set_err.starts_with("wp: invalid: unknown setting \"nope\""),
+        "{set_err}"
+    );
+    assert_eq!(set_err, get_err);
+    let out = home.wp(&["--json", "config", "get", "nope"]);
+    let err: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["error"]["kind"], "invalid");
+
+    // The download root may not hold waypoint's own files.
+    let home_dir = home.0.to_str().unwrap();
+    let inside = home.path("dl");
+    for root in [home_dir, inside.to_str().unwrap()] {
+        let err = home.fails(&["config", "set", "download_root", root]);
+        assert!(err.contains("overlaps"), "{err}");
+    }
+
+    // Network paths are refused before anything is opened.
+    let err = home.fails(&["add", r"\\192.0.2.1\share\a.torrent"]);
+    assert!(err.contains("network"), "{err}");
+
+    // `wp limit` alone shows the limits.
+    home.ok(&["limit", "--down", "50"]);
+    let text = home.ok(&["limit"]);
+    assert!(
+        text.contains("50 KiB/s") && text.contains("unlimited"),
+        "{text}"
+    );
+    let v = home.json(&["limit"]);
+    assert_eq!(v["down_limit_kib"], 50);
+    assert_eq!(v["up_limit_kib"], 0);
+}

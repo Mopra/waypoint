@@ -63,6 +63,18 @@ pub fn query(q: &QueryReply) -> String {
     }
 }
 
+/// The two rate limits, `unlimited` for 0.
+pub fn limits(s: &Settings) -> String {
+    let one = |kib: u32| {
+        if kib == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{kib} KiB/s")
+        }
+    };
+    key_values(&[("down", one(s.down_limit_kib)), ("up", one(s.up_limit_kib))])
+}
+
 /// `key = value` lines.
 pub fn settings(s: &Settings) -> String {
     s.entries()
@@ -460,6 +472,15 @@ mod tests {
             serde_json::from_str(&error_json(&AppError::NotFound("x".into()))).unwrap();
         assert_eq!(v["error"]["kind"], "not_found");
         assert_eq!(v["error"]["message"], "x");
+    }
+
+    #[test]
+    fn limits_text() {
+        let s = Settings {
+            down_limit_kib: 50,
+            ..Settings::default()
+        };
+        assert_eq!(limits(&s), "down: 50 KiB/s\nup:   unlimited");
     }
 
     #[test]

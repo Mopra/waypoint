@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use waypoint_core::app::commands::{Command, Target};
-use waypoint_core::app::model::TorrentSource;
+use waypoint_core::app::model::{SETTING_KEYS, TorrentSource, clean_text};
 use waypoint_core::app::queries::{self, Query, QueryReply};
 use waypoint_core::app::{AppError, Origin, Reply, ReplyBody, Request, RequestBody};
 use waypoint_core::storage::FilePriority;
@@ -182,6 +182,39 @@ enum Show {
     Reply,
     /// Print one setting from a `GetConfig` reply.
     Setting(String),
+    /// Print the rate limits from a `GetConfig` reply.
+    Limits,
+    /// Print the reply, then a note when the setting needs a daemon restart.
+    SettingChanged(String),
+}
+
+/// Settings the daemon reads only at start.
+const RESTART_KEYS: [&str; 4] = ["listen_port", "bind_address", "proxy", "transport"];
+
+/// The note printed after changing a setting from [`RESTART_KEYS`].
+fn restart_note(key: &str) -> Option<String> {
+    RESTART_KEYS.contains(&key).then(|| {
+        format!("note: {key} takes effect after a daemon restart (`wp stop`, then any wp command)")
+    })
+}
+
+/// The canonical name of a setting key, including the dotted alias.
+fn canonical_key(key: &str) -> Option<&'static str> {
+    let key = if key == "mcp.allow_delete_data" {
+        "mcp_allow_delete_data"
+    } else {
+        key
+    };
+    SETTING_KEYS.iter().copied().find(|k| *k == key)
+}
+
+/// The same error the daemon gives for an unknown key.
+fn unknown_setting(key: &str) -> AppError {
+    AppError::Invalid(format!(
+        "unknown setting {:?}, known: {}",
+        clean_text(key),
+        SETTING_KEYS.join(", ")
+    ))
 }
 
 /// What a subcommand turns into. Only parsing: no rules.
@@ -232,6 +265,10 @@ fn plan(cmd: Cmd) -> Result<Plan, String> {
         Cmd::Remove {
             id, delete_data, ..
         } => send(Command::Remove { id, delete_data }.into()),
+        Cmd::Limit {
+            down: None,
+            up: None,
+        } => Ok(Plan::Send(Query::GetConfig.into(), Show::Limits)),
         Cmd::Limit { down, up } => send(
             Command::SetLimits {
                 down_kib: down,
@@ -259,7 +296,14 @@ fn plan(cmd: Cmd) -> Result<Plan, String> {
         }),
         Cmd::Config {
             action: ConfigCmd::Set { key, value },
-        } => send(Command::SetConfig { key, value }.into()),
+        } => Ok(Plan::Send(
+            Command::SetConfig {
+                key: key.clone(),
+                value,
+            }
+            .into(),
+            Show::SettingChanged(key),
+        )),
         Cmd::Config {
             action: ConfigCmd::Get { key },
         } => Ok(Plan::Send(
@@ -312,13 +356,39 @@ async fn run(cli: Cli) -> Result<(), String> {
     let reply = call(&mut client, body).await?;
     match (show, reply) {
         (Show::Setting(key), Ok(ReplyBody::Query(QueryReply::Config(s)))) => {
-            let value = s
-                .get(&key)
-                .ok_or_else(|| format!("unknown setting {key:?}"))?;
+            let Some(canon) = canonical_key(&key) else {
+                return print(json, Err(unknown_setting(&key)));
+            };
             if json {
-                println!("{}", render::json(&serde_json::json!({ key: value })));
+                // The value with its JSON type: numbers, booleans, null.
+                let all = serde_json::to_value(&s).map_err(|e| e.to_string())?;
+                let value = all.get(canon).cloned().unwrap_or_default();
+                println!("{}", render::json(&serde_json::json!({ canon: value })));
             } else {
-                println!("{value}");
+                println!("{}", s.get(canon).unwrap_or_default());
+            }
+            Ok(())
+        }
+        (Show::Limits, Ok(ReplyBody::Query(QueryReply::Config(s)))) => {
+            if json {
+                let limits = serde_json::json!({
+                    "down_limit_kib": s.down_limit_kib,
+                    "up_limit_kib": s.up_limit_kib,
+                });
+                println!("{}", render::json(&limits));
+            } else {
+                println!("{}", render::limits(&s));
+            }
+            Ok(())
+        }
+        (Show::SettingChanged(key), reply @ Ok(_)) => {
+            print(json, reply)?;
+            if let Some(note) = canonical_key(&key).and_then(restart_note) {
+                if json {
+                    eprintln!("{note}");
+                } else {
+                    println!("{note}");
+                }
             }
             Ok(())
         }
@@ -506,6 +576,37 @@ mod tests {
         let cli = ok(&["mcp", "--read-only"]);
         assert!(matches!(cli.command, Cmd::Mcp { read_only: true }));
         assert!(Cli::try_parse_from(["wp", "limit", "--down", "-5"]).is_err());
+    }
+
+    #[test]
+    fn restart_notes_and_keys() {
+        for key in RESTART_KEYS {
+            assert!(restart_note(key).unwrap().contains("restart"), "{key}");
+        }
+        assert!(restart_note("seed_ratio").is_none());
+        assert_eq!(
+            canonical_key("mcp.allow_delete_data"),
+            Some("mcp_allow_delete_data")
+        );
+        assert_eq!(canonical_key("listen_port"), Some("listen_port"));
+        assert_eq!(canonical_key("nope"), None);
+        for key in RESTART_KEYS {
+            assert!(SETTING_KEYS.contains(&key), "{key}");
+        }
+        assert!(
+            unknown_setting("nope")
+                .to_string()
+                .starts_with("invalid: unknown setting \"nope\"")
+        );
+    }
+
+    #[test]
+    fn limit_without_flags_reads_the_settings() {
+        let cli = Cli::try_parse_from(["wp", "limit"]).unwrap();
+        assert!(matches!(
+            plan(cli.command).unwrap(),
+            Plan::Send(RequestBody::Query(Query::GetConfig), Show::Limits)
+        ));
     }
 
     #[test]

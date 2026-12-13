@@ -1,6 +1,7 @@
 //! Starts the engine and serves IPC. Also the client side of the lifecycle:
 //! connecting to the daemon, and starting a detached one when none runs.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use waypoint_core::app::commands::{self, Command};
@@ -19,11 +20,15 @@ const LOG_MAX: u64 = 1024 * 1024;
 pub async fn run(paths: &Paths) -> Result<(), String> {
     let settings = config::load_settings(paths)?;
     let endpoint = paths.endpoint();
-    // Claim the endpoint first: a second daemon must not overwrite the token.
-    let listener = ipc::bind(&endpoint).await.map_err(|e| e.to_string())?;
+    // One daemon per data directory: the lock is held until this returns, and
+    // nothing touches the token or the endpoint before it is ours.
+    let _lock = lock(paths)?;
+    // Token before endpoint: a client can only connect once the new token is
+    // in place, so it never reads a stale one.
     let token = engine::new_ipc_token().map_err(|e| format!("random token: {e}"))?;
     ipc::write_token(&paths.token_file(), &token)
         .map_err(|e| format!("{}: {e}", paths.token_file().display()))?;
+    let listener = ipc::bind(&endpoint).await.map_err(|e| e.to_string())?;
     let engine = Engine::start(EngineConfig {
         settings,
         data_dir: paths.data_dir.clone(),
@@ -34,9 +39,11 @@ pub async fn run(paths: &Paths) -> Result<(), String> {
     eprintln!("waypoint: daemon listening on {endpoint}");
 
     let for_handler = engine.clone();
+    let protected = Arc::new(vec![paths.config_dir.clone(), paths.data_dir.clone()]);
     let handler = move |req| {
         let engine = for_handler.clone();
-        async move { app::handle(&engine, req).await }
+        let protected = protected.clone();
+        async move { app::handle(&engine, req, &protected).await }
     };
     let for_shutdown = engine.clone();
     let shutdown = async move {
@@ -57,14 +64,47 @@ pub async fn run(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes the exclusive daemon lock on `daemon.lock`. The OS releases it when
+/// the file is closed or the process dies, so a crash leaves no stale lock.
+pub fn lock(paths: &Paths) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(&paths.data_dir)
+        .map_err(|e| format!("{}: {e}", paths.data_dir.display()))?;
+    let path = paths.lock_file();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(IpcError::AlreadyRunning.to_string()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 async fn ctrl_c() {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
 }
 
+/// A daemon that is starting may still be replacing its token: a refused
+/// token is retried once after this pause.
+const TOKEN_RETRY: Duration = Duration::from_millis(250);
+
 /// Connects to the running daemon.
 pub async fn try_connect(paths: &Paths) -> Result<Client, IpcError> {
+    match connect_once(paths).await {
+        Err(IpcError::BadToken) => {
+            tokio::time::sleep(TOKEN_RETRY).await;
+            connect_once(paths).await
+        }
+        other => other,
+    }
+}
+
+async fn connect_once(paths: &Paths) -> Result<Client, IpcError> {
     let stream = ipc::connect_stream(&paths.endpoint()).await?;
     // Read after connecting: a stale token file alone does not mean a daemon.
     let token = ipc::read_token(&paths.token_file())?;
