@@ -36,10 +36,7 @@ ignore = false
 
 [bans]
 multiple-versions = "warn"
-# Our workspace path dependencies have no version, so cargo-deny counts them
-# as wildcards. Switch to "deny" once they carry `version = "0.1.0"` or the
-# crates are marked `publish = false`.
-wildcards = "warn"
+wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 
