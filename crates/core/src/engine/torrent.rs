@@ -1863,7 +1863,29 @@ impl Torrent {
         }
     }
 
+    /// Sends the `have` messages batched since the last tick.
+    fn flush_haves(&mut self) {
+        if self.pending_haves.is_empty() {
+            return;
+        }
+        let haves = std::mem::take(&mut self.pending_haves);
+        for p in self.peers.values() {
+            let theirs = p.bitfield.as_ref();
+            let send: Vec<u32> = haves
+                .iter()
+                .copied()
+                .filter(|i| theirs.is_none_or(|bf| !bf.has(*i)))
+                .collect();
+            if !send.is_empty() {
+                let _ = p.tx.try_send(PeerCmd::Haves(send));
+            }
+        }
+    }
+
     fn on_complete(&mut self, announce: bool) {
+        // Peers learn we are a seed before seed to seed links are closed, so
+        // they do not dial us again.
+        self.flush_haves();
         if announce && self.started_sent {
             self.completed_pending = true;
             self.next_announce_ms = 0;
@@ -2526,21 +2548,7 @@ impl Torrent {
             self.send_cancels(late);
             self.expire_buffers(now);
         }
-        // Haves, batched.
-        if !self.pending_haves.is_empty() {
-            let haves = std::mem::take(&mut self.pending_haves);
-            for p in self.peers.values() {
-                let theirs = p.bitfield.as_ref();
-                let send: Vec<u32> = haves
-                    .iter()
-                    .copied()
-                    .filter(|i| theirs.is_none_or(|bf| !bf.has(*i)))
-                    .collect();
-                if !send.is_empty() {
-                    let _ = p.tx.try_send(PeerCmd::Haves(send));
-                }
-            }
-        }
+        self.flush_haves();
         // Metadata request timeouts.
         if self.ready.is_none() {
             for p in self.peers.values_mut() {

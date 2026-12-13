@@ -624,6 +624,9 @@ impl Session {
             failures: Mutex::new(BTreeMap::new()),
         });
         if let Some(tcp) = listener {
+            // A uTP only engine takes no TCP at all, in either direction. The
+            // listener was still bound so TCP and uTP share the port number.
+            let tcp = (transport != OutTransport::Utp).then_some(tcp);
             listener::spawn(Arc::clone(&shared), tcp, utp, stop_rx);
         }
         shared.start_dht().await;

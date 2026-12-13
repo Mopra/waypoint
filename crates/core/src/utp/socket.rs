@@ -28,6 +28,9 @@ const ACCEPT_BACKLOG: usize = 128;
 /// may not fill the backlog. Loopback is exempt: it cannot be spoofed from
 /// outside the host.
 const BACKLOG_PER_SOURCE: usize = 8;
+/// Tries for one datagram while the send buffer is full (backing off from
+/// 0.2 ms to about 13 ms, about 50 ms in all).
+const SEND_RETRIES: u32 = 8;
 /// Datagrams handled per wakeup before sending what they produced.
 const RECV_BATCH: usize = 256;
 /// How long a dropped stream whose FIN was acknowledged keeps answering the peer.
@@ -500,6 +503,34 @@ enum Event {
     Wake,
 }
 
+/// Sends one datagram. A full send buffer is waited out instead of counted
+/// as loss: macOS and the BSDs answer a burst with `ENOBUFS` rather than
+/// blocking (their default UDP send buffer is about 9 KiB), and dropping
+/// those packets made every burst look like heavy loss, so the window
+/// collapsed and connections timed out. Other errors (unreachable hosts)
+/// behave like packet loss.
+async fn send_datagram(socket: &UdpSocket, p: &[u8], addr: SocketAddr) {
+    for attempt in 0..SEND_RETRIES {
+        match socket.send_to(p, addr).await {
+            Ok(_) => return,
+            Err(e) if buffer_full(&e) => {
+                tokio::time::sleep(Duration::from_micros(200u64 << attempt.min(6))).await;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// `ENOBUFS` (55 on macOS and the BSDs, 105 on Linux, `WSAENOBUFS` 10055 on
+/// Windows) or anything else that says the send buffer is full.
+fn buffer_full(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(55 | 105 | 10055))
+        || matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+        )
+}
+
 async fn drive(shared: Arc<Shared>) {
     let socket = shared.socket.clone();
     let mut buf = vec![0u8; DATAGRAM_MAX];
@@ -513,8 +544,7 @@ async fn drive(shared: Arc<Shared>) {
             }
         };
         for (addr, p) in out.drain(..) {
-            // Errors (unreachable hosts, full buffers) behave like packet loss.
-            let _ = socket.send_to(&p, addr).await;
+            send_datagram(&socket, &p, addr).await;
         }
         let sleep_until = deadline
             .map(|us| shared.start + Duration::from_micros(us))

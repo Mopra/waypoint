@@ -62,15 +62,16 @@ pub(crate) async fn bind(
     Err(last.unwrap_or_else(|| io::Error::other("no free port")))
 }
 
-/// Accepts until `stop` turns true.
+/// Accepts until `stop` turns true. Without `tcp` (a uTP only engine) only
+/// uTP is accepted.
 pub(crate) fn spawn(
     shared: Arc<Shared>,
-    tcp: TcpListener,
+    tcp: Option<TcpListener>,
     utp: Option<UtpSocket>,
     stop: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(HANDSHAKES_MAX));
-    {
+    if let Some(tcp) = tcp {
         let (shared, permits, mut stop) = (Arc::clone(&shared), Arc::clone(&permits), stop.clone());
         tokio::spawn(async move {
             loop {

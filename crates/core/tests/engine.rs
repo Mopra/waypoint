@@ -189,7 +189,16 @@ fn multi(name: &str, seed: u64, sizes: &[usize], piece: u32) -> BuiltTorrent {
 }
 
 async fn seeder(name: &str, built: &BuiltTorrent, enc: Encryption) -> (Node, TorrentId) {
-    let a = node(&format!("{name}-a"), enc).await;
+    seeder_over(name, built, enc, OutTransport::Tcp).await
+}
+
+async fn seeder_over(
+    name: &str,
+    built: &BuiltTorrent,
+    enc: Encryption,
+    transport: OutTransport,
+) -> (Node, TorrentId) {
+    let a = node_with(&format!("{name}-a"), |s| s.encryption = enc, transport).await;
     write_files(built, name, &a.root());
     let id = add(&a, built, false).await;
     wait_state(&a, id, TorrentState::Seeding, 10).await;
@@ -205,7 +214,9 @@ async fn shutdown(n: Node) {
 async fn transfer(enc: Encryption, transport: OutTransport) {
     let name = format!("xfer-{enc:?}-{transport:?}").to_lowercase();
     let built = multi(&name, 7, &[300_000, 1, 0, 777_777, 65_536], 64 * 1024);
-    let (a, id) = seeder(&name, &built, enc).await;
+    // Both ends use the transport under test, so with uTP only neither side
+    // may fall back to TCP in either direction.
+    let (a, id) = seeder_over(&name, &built, enc, transport).await;
     // Slow enough (about 2 s) that the connection shows in snapshots.
     a.e.send(EngineCommand::ChangeSettings(vec![
         waypoint_core::app::model::SettingChange::UpLimitKib(512),
@@ -215,13 +226,16 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     let b = node_with(&format!("{name}-b"), |s| s.encryption = enc, transport).await;
     add(&b, &built, false).await;
     connect(&b, id, &a).await;
+    // Every peer either side ever showed during the transfer.
     let mut peers = Vec::new();
+    let mut seeder_peers = Vec::new();
     wait(&b, "seeding", 20, |s| {
         let t = s.torrent(id);
-        if let Some(t) = t
-            && !t.peers.is_empty()
-        {
-            peers = t.peers.clone();
+        if let Some(t) = t {
+            peers.extend(t.peers.iter().cloned());
+        }
+        if let Some(at) = a.e.snapshot().torrent(id) {
+            seeder_peers.extend(at.peers.iter().cloned());
         }
         t.is_some_and(|t| t.detail.summary.state == TorrentState::Seeding)
     })
@@ -236,7 +250,21 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     } else {
         PeerTransport::Tcp
     };
-    assert!(peers.iter().all(|p| p.transport == want), "{peers:?}");
+    for (side, list) in [("downloader", &peers), ("seeder", &seeder_peers)] {
+        for p in list.iter() {
+            assert_eq!(
+                p.transport,
+                want,
+                "the {side} had a {:?} peer ({} connection) under {transport:?}: {p:?}",
+                p.transport,
+                if p.flags.incoming {
+                    "incoming"
+                } else {
+                    "outgoing"
+                }
+            );
+        }
+    }
     // Both are seeds now: neither dials the other again.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(a.view(id).peers.is_empty(), "{:?}", a.view(id).peers);
@@ -636,22 +664,30 @@ async fn upload_cap_holds() {
 }
 
 /// A fake peer on `[::1]` that offers metadata of `size` bytes and answers
-/// every ut_metadata request with garbage. Counts the requests it answered.
+/// every ut_metadata request with garbage. Counts the requests it received
+/// and the ones it answered.
 async fn metadata_liar(
     ih: waypoint_core::id::InfoHash,
     size: usize,
-) -> Option<(SocketAddr, std::sync::Arc<AtomicU32>)> {
+) -> Option<(
+    SocketAddr,
+    std::sync::Arc<AtomicU32>,
+    std::sync::Arc<AtomicU32>,
+)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let l = tokio::net::TcpListener::bind("[::1]:0").await.ok()?;
     let addr = l.local_addr().unwrap();
     let served = std::sync::Arc::new(AtomicU32::new(0));
+    let asked_total = std::sync::Arc::new(AtomicU32::new(0));
     let counter = served.clone();
+    let asked_all = asked_total.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = l.accept().await else {
                 return;
             };
             let counter = counter.clone();
+            let asked = asked_all.clone();
             tokio::spawn(async move {
                 let mut hs = [0u8; 68];
                 if s.read_exact(&mut hs).await.is_err() || hs[0] != 19 {
@@ -687,6 +723,7 @@ async fn metadata_liar(
                             .and_then(|n| n.parse().ok())
                             .unwrap_or(0);
                         let len = size.saturating_sub(piece * 16384).min(16384);
+                        asked.fetch_add(1, Ordering::Relaxed);
                         // Answer a little late, so the honest seeder takes
                         // part in the same round.
                         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -704,7 +741,7 @@ async fn metadata_liar(
             });
         }
     });
-    Some((addr, served))
+    Some((addr, served, asked_total))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -720,7 +757,7 @@ async fn metadata_liar_does_not_stall_a_magnet() {
     let built = tb.build();
     let size = built.info_bytes.len();
     assert!(size > 16 * 1024, "{size}");
-    let Some((liar, served)) = metadata_liar(built.info_hash, size).await else {
+    let Some((liar, served, asked)) = metadata_liar(built.info_hash, size).await else {
         eprintln!("skipped: this host has no IPv6 loopback for the fake peer");
         return;
     };
@@ -745,9 +782,14 @@ async fn metadata_liar_does_not_stall_a_magnet() {
     })
     .await
     .unwrap();
-    // The liar is asked first; its answer comes after the honest seeder
-    // joined and was asked for the other piece, so one round mixes both.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The liar is asked first; its answer comes 400 ms later, after the
+    // honest seeder joined and was asked for the other piece, so one round
+    // mixes both.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while asked.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "the liar was never asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     connect(&b, id, &a).await;
     wait_state(&b, id, TorrentState::Seeding, 20).await;
     check_files(&built, "liar", &b.root(), &[]);
