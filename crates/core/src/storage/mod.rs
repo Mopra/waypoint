@@ -29,8 +29,8 @@ pub const MAX_COMPONENT_BYTES: usize = 255;
 const MAX_KEPT_EXTENSION: usize = 32;
 /// Largest resume file accepted by [`ResumeData::decode`].
 const RESUME_MAX: usize = 16 * 1024 * 1024;
-/// Longest `subdir` stored in resume data.
-const SUBDIR_MAX: usize = 4096;
+/// Longest `subdir` or `save path` stored in resume data.
+const PATH_TEXT_MAX: usize = 4096;
 /// Resume format version written and accepted.
 const RESUME_VERSION: i64 = 1;
 
@@ -260,7 +260,7 @@ impl Layout {
                 .iter()
                 .next()
                 .map(|c| c.to_string_lossy().to_lowercase());
-            if first.as_deref() == Some(PARTS_FILE_NAME) {
+            if first.as_deref().is_some_and(is_parts_file_name) {
                 return Err(PathError::Conflict(safe.to_string_lossy().into_owned()));
             }
             check_conflict(&safe, &mut seen_files, &mut seen_dirs)?;
@@ -291,19 +291,17 @@ impl Layout {
         let len = len.min(piece_size - begin);
         let start = u64::from(piece) * u64::from(self.piece_length) + u64::from(begin);
         let end = start + u64::from(len);
-        // First file whose end lies past `start`.
+        // Binary search: the last file starting at or before `start` is the
+        // one holding it (a zero length file there starts past `start`, or
+        // sits before it and is skipped below). Logarithmic in the file count.
         let first = self
-            .files
-            .iter()
-            .zip(&self.starts)
-            .position(|((_, flen), s)| s + flen > start);
-        let first = match first {
-            Some(f) => f,
-            None => return out,
-        };
+            .starts
+            .partition_point(|s| *s <= start)
+            .saturating_sub(1);
+        let files = self.files.get(first..).unwrap_or_default();
+        let starts = self.starts.get(first..).unwrap_or_default();
         let mut pos = start;
-        for (i, ((_, flen), fstart)) in self.files.iter().zip(&self.starts).enumerate().skip(first)
-        {
+        for (k, ((_, flen), fstart)) in files.iter().zip(starts).enumerate() {
             if pos >= end {
                 break;
             }
@@ -315,7 +313,7 @@ impl Layout {
             // take <= len <= u32::MAX
             let take32 = u32::try_from(take).unwrap_or(u32::MAX);
             out.push(Span {
-                file_index: i,
+                file_index: first + k,
                 file_offset: pos - fstart,
                 len: take32,
             });
@@ -376,9 +374,18 @@ impl Layout {
 }
 
 /// Name of the side file, directly under the torrent directory, that holds
-/// the bytes of boundary pieces falling in skipped files. A torrent whose
-/// first path component has this name (any case) is refused by [`Layout::new`].
-pub const PARTS_FILE_NAME: &str = ".waypoint.parts";
+/// the bytes of boundary pieces falling in skipped files:
+/// `.waypoint.<info hash hex>.parts`. Per info hash, so torrents sharing a
+/// directory never share one. A torrent whose first path component looks
+/// like any such name (`.waypoint.*.parts`, any case) is refused by [`Layout::new`].
+pub fn parts_file_name(info_hash: &InfoHash) -> String {
+    format!(".waypoint.{}.parts", info_hash.to_hex())
+}
+
+/// True for names of the `.waypoint.*.parts` form; `lower` is lower case.
+fn is_parts_file_name(lower: &str) -> bool {
+    lower.starts_with(".waypoint.") && lower.ends_with(".parts")
+}
 
 // File selection
 
@@ -557,6 +564,14 @@ pub struct ResumeData {
     /// Per file priority, same order as `files`. Resume data written before
     /// file selection existed decodes as all `Normal`, one per entry of `files`.
     pub file_priorities: Vec<FilePriority>,
+    /// Absolute directory the torrent's files live in, so a torrent stays put
+    /// when the download root changes. `None` in resume data written before
+    /// this field existed.
+    pub save_path: Option<String>,
+    /// Indexes of the files this torrent created (and so may delete), sorted.
+    /// Resume data written before this field existed decodes as every file,
+    /// `0..files.len()`, which matches the old behaviour.
+    pub owned_files: Vec<u32>,
 }
 
 fn u64_value(v: u64) -> Value {
@@ -569,6 +584,20 @@ fn get_u64(dict: &Value, key: &'static str) -> Result<u64, ResumeError> {
         .and_then(Value::as_int)
         .ok_or(ResumeError::Missing(key))?;
     u64::try_from(i).map_err(|_| ResumeError::Invalid(key))
+}
+
+/// An optional UTF-8 string of at most [`PATH_TEXT_MAX`] bytes.
+fn optional_path_text(dict: &Value, key: &'static str) -> Result<Option<String>, ResumeError> {
+    match dict.get(key.as_bytes()) {
+        None => Ok(None),
+        Some(v) => {
+            let s = v.as_str().ok_or(ResumeError::Invalid(key))?;
+            if s.len() > PATH_TEXT_MAX {
+                return Err(ResumeError::Invalid(key));
+            }
+            Ok(Some(s.to_owned()))
+        }
+    }
 }
 
 impl ResumeData {
@@ -597,6 +626,18 @@ impl ResumeData {
         if let Some(s) = &self.subdir {
             d.insert(b"subdir".to_vec(), Value::Bytes(s.as_bytes().to_vec()));
         }
+        if let Some(s) = &self.save_path {
+            d.insert(b"save path".to_vec(), Value::Bytes(s.as_bytes().to_vec()));
+        }
+        d.insert(
+            b"owned files".to_vec(),
+            Value::List(
+                self.owned_files
+                    .iter()
+                    .map(|i| Value::Int(i64::from(*i)))
+                    .collect(),
+            ),
+        );
         d.insert(
             b"file priorities".to_vec(),
             Value::Bytes(self.file_priorities.iter().map(|p| p.to_u8()).collect()),
@@ -665,15 +706,18 @@ impl ResumeData {
             Some(_) => return Err(ResumeError::Invalid("paused")),
             None => return Err(ResumeError::Missing("paused")),
         };
-        let subdir = match root.get(b"subdir") {
-            None => None,
-            Some(v) => {
-                let s = v.as_str().ok_or(ResumeError::Invalid("subdir"))?;
-                if s.len() > SUBDIR_MAX {
-                    return Err(ResumeError::Invalid("subdir"));
-                }
-                Some(s.to_owned())
-            }
+        let subdir = optional_path_text(&root, "subdir")?;
+        let save_path = optional_path_text(&root, "save path")?;
+        let owned_files = match root.get(b"owned files") {
+            None => (0..u32::try_from(files.len()).map_err(|_| ResumeError::Invalid("files"))?)
+                .collect(),
+            Some(v) => v
+                .as_list()
+                .ok_or(ResumeError::Invalid("owned files"))?
+                .iter()
+                .map(|x| x.as_int().and_then(|i| u32::try_from(i).ok()))
+                .collect::<Option<Vec<u32>>>()
+                .ok_or(ResumeError::Invalid("owned files"))?,
         };
         let file_priorities = match root.get(b"file priorities") {
             None => vec![FilePriority::Normal; files.len()],
@@ -695,6 +739,8 @@ impl ResumeData {
             paused,
             subdir,
             file_priorities,
+            save_path,
+            owned_files,
         })
     }
 }
@@ -962,7 +1008,96 @@ mod tests {
             paused: true,
             subdir: Some("movies/2026".to_owned()),
             file_priorities: vec![FilePriority::High, FilePriority::Skip, FilePriority::Normal],
+            save_path: Some("/srv/torrents/\u{e9}t\u{e9}".to_owned()),
+            owned_files: vec![0, 2],
         }
+    }
+
+    #[test]
+    fn resume_owned_files() {
+        let r = sample_resume();
+        assert_eq!(
+            ResumeData::decode(&r.encode()).unwrap().owned_files,
+            vec![0, 2]
+        );
+        let Value::Dict(mut d) = bencode::decode(&r.encode()).unwrap() else {
+            panic!("not a dict");
+        };
+        // Older resume data: every file counts as owned.
+        assert!(d.remove(&b"owned files"[..]).is_some());
+        let back = ResumeData::decode(&bencode::encode(&Value::Dict(d.clone()))).unwrap();
+        assert_eq!(back.owned_files, vec![0, 1, 2]);
+        d.insert(b"owned files".to_vec(), Value::List(vec![Value::Int(-1)]));
+        assert_eq!(
+            ResumeData::decode(&bencode::encode(&Value::Dict(d))),
+            Err(ResumeError::Invalid("owned files"))
+        );
+    }
+
+    #[test]
+    fn spans_are_fast_with_300k_files() {
+        // 300k files of 3 bytes plus a zero length file every 1000, 4 byte pieces.
+        let mut files = Vec::new();
+        for i in 0..300_000u32 {
+            files.push((vec![format!("f{i}")], 3u64));
+            if i % 1000 == 0 {
+                files.push((vec![format!("z{i}")], 0u64));
+            }
+        }
+        let l = Layout::new(&files, 4).unwrap();
+        assert_eq!(l.piece_count(), 225_000);
+        let t = std::time::Instant::now();
+        let mut total = 0u64;
+        for p in 0..l.piece_count() {
+            for s in l.spans(p, 0, 4) {
+                assert_ne!(l.files()[s.file_index].1, 0);
+                total += u64::from(s.len);
+            }
+        }
+        assert_eq!(total, l.total_length());
+        // A linear scan per piece would take minutes here.
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        // Spot check a span that starts right after a zero length file.
+        // f0 [0..3] z0 [3..3] f1 [3..6]: piece 0 is f0[0..3] + f1[0..1].
+        assert_eq!(l.spans(0, 0, 4), vec![span(0, 0, 3), span(2, 0, 1)]);
+    }
+
+    #[test]
+    fn resume_save_path() {
+        let r = sample_resume();
+        assert_eq!(
+            ResumeData::decode(&r.encode()).unwrap().save_path,
+            r.save_path
+        );
+        let none = ResumeData {
+            save_path: None,
+            ..r.clone()
+        };
+        assert_eq!(ResumeData::decode(&none.encode()), Ok(none));
+
+        // Older resume data has no `save path` key.
+        let Value::Dict(mut d) = bencode::decode(&r.encode()).unwrap() else {
+            panic!("not a dict");
+        };
+        assert!(d.remove(&b"save path"[..]).is_some());
+        let back = ResumeData::decode(&bencode::encode(&Value::Dict(d.clone()))).unwrap();
+        assert_eq!(back.save_path, None);
+        assert_eq!(back.subdir, r.subdir);
+
+        // Not UTF-8, or over long, is refused.
+        d.insert(b"save path".to_vec(), Value::Bytes(vec![0xff, 0xfe]));
+        assert_eq!(
+            ResumeData::decode(&bencode::encode(&Value::Dict(d.clone()))),
+            Err(ResumeError::Invalid("save path"))
+        );
+        d.insert(
+            b"save path".to_vec(),
+            Value::Bytes(vec![b'a'; PATH_TEXT_MAX + 1]),
+        );
+        assert_eq!(
+            ResumeData::decode(&bencode::encode(&Value::Dict(d))),
+            Err(ResumeError::Invalid("save path"))
+        );
     }
 
     #[test]
@@ -1042,6 +1177,12 @@ mod tests {
             Err(PathError::Conflict(_))
         ));
         assert!(Layout::new(&[(s(&["d", ".waypoint.parts"]), 1)], 16).is_ok());
+        let name = parts_file_name(&InfoHash([0xab; 20]));
+        assert_eq!(name, format!(".waypoint.{}.parts", "ab".repeat(20)));
+        assert!(matches!(
+            Layout::new(&[(vec![name.to_uppercase()], 1)], 16),
+            Err(PathError::Conflict(_))
+        ));
     }
 
     #[test]

@@ -3,20 +3,39 @@
 //! Sync `std::fs` code. Async callers run it in `spawn_blocking`;
 //! [`verify_all`] does that itself.
 //!
+//! # Confinement
+//!
+//! Nothing is created or opened outside the configured download root. The
+//! torrent directory is created one step at a time from the canonical
+//! download root, and every step is canonicalized and checked to still be
+//! inside it, so a pre-existing symlink (`download_root/foo -> ~/.ssh`) is
+//! refused. Files are then checked the same way against the canonical
+//! torrent directory, and an existing symlink at a file's own path is refused.
+//!
+//! # Ownership
+//!
+//! A file this torrent created is "owned". A file that already existed and
+//! is not listed as owned by an earlier session (see
+//! [`StorageParams::owned_files`]) is foreign: it is never shrunk or truncated
+//! (only grown with `set_len` when shorter), its contents are treated as data
+//! to hash check, and [`Storage::delete_files`] never deletes it.
+//!
 //! # File selection and the parts file
 //!
 //! Files with [`FilePriority::Skip`] are not created. A boundary piece (one
 //! that holds bytes of several files) can mix wanted and skipped files; its
 //! bytes for the wanted files go to those files, and the whole piece is also
-//! kept in `<root>/.waypoint.parts` so it can still be hashed and served.
+//! kept in `<torrent dir>/.waypoint.<info hash hex>.parts` so it can still be
+//! hashed and served.
 //!
-//! Parts file format: the 8 byte magic `WPPARTS1`, then records of
-//! `piece: u32 BE`, `len: u32 BE`, `len` bytes of piece data. `len` is always
-//! the piece size. There is at most one record per piece (a rewrite
-//! overwrites in place) and only boundary pieces are ever recorded, so the
-//! file holds at most one piece per file boundary. On open the records are
-//! scanned; the first bad or truncated record ends the scan and the file is
-//! cut there (that data is simply downloaded again).
+//! Parts file format: the 8 byte magic `WPPARTS1` and the 20 byte info hash,
+//! then records of `piece: u32 BE`, `len: u32 BE`, `len` bytes of piece data.
+//! `len` is always the piece size. There is at most one record per piece (a
+//! rewrite overwrites in place) and only boundary pieces are ever recorded, so
+//! the file holds at most one piece per file boundary. On open, a parts file
+//! whose magic or info hash does not match, or that holds an invalid record,
+//! is refused and never modified. Only a record cut short at the very end (a
+//! torn write of our own file) is trimmed off.
 //!
 //! A file "on disk" is one that was wanted at open, already existed at open,
 //! or was switched to wanted later. Reads and writes for a file on disk always
@@ -26,7 +45,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -34,32 +53,73 @@ use sha1::{Digest, Sha1};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use super::{FilePriority, Layout, PARTS_FILE_NAME, Span};
+use super::{FilePriority, Layout, Span, parts_file_name};
+use crate::id::InfoHash;
 use crate::pieces::Bitfield;
 
 /// Open file handles kept at once.
 const HANDLE_CACHE_MAX: usize = 64;
 /// First bytes of the parts file.
 const PARTS_MAGIC: &[u8; 8] = b"WPPARTS1";
+/// Size of the parts file header: magic plus info hash.
+const PARTS_FILE_HEADER: u64 = 28;
 /// Size of a parts record header.
-const PARTS_HEADER: u64 = 8;
+const PARTS_RECORD_HEADER: u64 = 8;
+
+/// Everything [`Storage::open`] needs besides the layout.
+#[derive(Debug, Clone)]
+pub struct StorageParams {
+    /// The configured download root. Nothing is created or opened outside it.
+    pub download_root: PathBuf,
+    /// The torrent's directory: equal to or inside `download_root`, either
+    /// absolute or relative to `download_root`. For a single file torrent this
+    /// is usually the download root itself.
+    pub torrent_root: PathBuf,
+    /// Names the parts file.
+    pub info_hash: InfoHash,
+    /// One per file. Empty means every file is `Normal`.
+    pub priorities: Vec<FilePriority>,
+    /// Files this torrent created in an earlier session
+    /// ([`super::ResumeData::owned_files`]). Empty for a new torrent.
+    pub owned_files: Vec<u32>,
+}
+
+impl StorageParams {
+    /// All files `Normal`, nothing owned from earlier.
+    pub fn new(
+        download_root: impl Into<PathBuf>,
+        torrent_root: impl Into<PathBuf>,
+        info_hash: InfoHash,
+    ) -> Self {
+        Self {
+            download_root: download_root.into(),
+            torrent_root: torrent_root.into(),
+            info_hash,
+            priorities: Vec::new(),
+            owned_files: Vec::new(),
+        }
+    }
+}
 
 /// The files of one torrent on disk. Send + Sync: all IO is positional.
 #[derive(Debug)]
 pub struct Storage {
     /// Canonical torrent directory.
     root: PathBuf,
+    /// Canonical download root.
+    download_root: PathBuf,
     layout: Layout,
     selection: RwLock<Selection>,
     handles: Mutex<HashMap<usize, Arc<File>>>,
     parts: Mutex<Parts>,
 }
 
-/// Which files are wanted and which exist. Lock order: selection, handles, parts.
+/// Which files are wanted, exist and are ours. Lock order: selection, handles, parts.
 #[derive(Debug)]
 struct Selection {
     priorities: Vec<FilePriority>,
     on_disk: Vec<bool>,
+    owned: Vec<bool>,
     /// Checked absolute path of each file on disk; `root.join(rel)` otherwise (never opened).
     paths: Vec<PathBuf>,
 }
@@ -68,6 +128,7 @@ struct Selection {
 #[derive(Debug)]
 struct Parts {
     path: PathBuf,
+    info_hash: InfoHash,
     file: Option<File>,
     /// Piece index to the offset of its data in the file.
     index: BTreeMap<u32, u64>,
@@ -93,29 +154,40 @@ fn escape(path: &Path) -> io::Error {
     )
 }
 
-/// Creates (or enters) each directory of `rel` under `root` one step at a
-/// time, checking after every step that the canonical path is still inside
-/// `root`. A symlink that leads out is refused before anything is created
-/// behind it. Returns the canonical parent directory.
-fn safe_parent(root: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let mut cur = root.to_path_buf();
-    if let Some(parent) = rel.parent() {
-        for comp in parent.components() {
-            let next = cur.join(comp);
-            match fs::create_dir(&next) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-            let canon = next.canonicalize()?;
-            if !canon.starts_with(root) {
-                return Err(escape(&next));
-            }
-            if !canon.is_dir() {
-                return Err(invalid("expected a directory, found a file"));
-            }
-            cur = canon;
+fn foreign_parts(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{}: {why}; refusing to use or change it", path.display()),
+    )
+}
+
+/// Creates (or enters) each directory of `rel` under `start` one step at a
+/// time. After every step the canonical path must still be inside
+/// `boundary`, so a symlink that leads out is refused before anything is
+/// created behind it. Only plain components are accepted. Returns the
+/// canonical final directory.
+fn walk_dirs(boundary: &Path, start: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let mut cur = start.to_path_buf();
+    for comp in rel.components() {
+        let comp = match comp {
+            Component::Normal(c) => c,
+            Component::CurDir => continue,
+            _ => return Err(escape(rel)),
+        };
+        let next = cur.join(comp);
+        match fs::create_dir(&next) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
+        let canon = next.canonicalize()?;
+        if !canon.starts_with(boundary) {
+            return Err(escape(&next));
+        }
+        if !canon.is_dir() {
+            return Err(invalid("expected a directory, found a file"));
+        }
+        cur = canon;
     }
     Ok(cur)
 }
@@ -125,8 +197,11 @@ fn safe_parent(root: &Path, rel: &Path) -> io::Result<PathBuf> {
 fn check_existing(root: &Path, path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(escape(path));
+            }
             let canon = path.canonicalize()?;
-            if !canon.starts_with(root) || meta.file_type().is_symlink() {
+            if !canon.starts_with(root) {
                 return Err(escape(path));
             }
             if !canon.is_file() {
@@ -139,31 +214,39 @@ fn check_existing(root: &Path, path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Creates file `rel` under `root` (directories too) sized to `len`, after the
-/// inside-root checks. Returns its checked absolute path.
-fn create_file(root: &Path, rel: &Path, len: u64) -> io::Result<PathBuf> {
-    let parent = safe_parent(root, rel)?;
+/// Creates or opens file `rel` under `root` (directories too) after the
+/// inside-root checks. A file we create, or one already `owned`, is sized to
+/// exactly `len`. A foreign file is only grown, never shrunk. Returns the
+/// checked absolute path and whether the file is owned.
+fn create_file(root: &Path, rel: &Path, len: u64, owned: bool) -> io::Result<(PathBuf, bool)> {
+    let parent = walk_dirs(root, root, rel.parent().unwrap_or(Path::new("")))?;
     let name = rel.file_name().ok_or_else(|| invalid("file has no name"))?;
     let path = parent.join(name);
-    check_existing(root, &path)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
-    if file.metadata()?.len() != len {
+    let existed = check_existing(root, &path)?;
+    let file = if existed {
+        OpenOptions::new().read(true).write(true).open(&path)?
+    } else {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?
+    };
+    let owned = owned || !existed;
+    let current = file.metadata()?.len();
+    if (owned && current != len) || current < len {
         file.set_len(len)?;
     }
-    Ok(path)
+    Ok((path, owned))
 }
 
 impl Parts {
-    /// Opens and scans an existing parts file, or prepares an empty one (not created yet).
-    fn load(root: &Path, layout: &Layout) -> io::Result<Self> {
-        let path = root.join(PARTS_FILE_NAME);
+    /// Opens and checks an existing parts file, or prepares an empty one (not created yet).
+    fn load(root: &Path, layout: &Layout, info_hash: InfoHash) -> io::Result<Self> {
+        let path = root.join(parts_file_name(&info_hash));
         let mut parts = Self {
             path,
+            info_hash,
             file: None,
             index: BTreeMap::new(),
             end: 0,
@@ -176,38 +259,42 @@ impl Parts {
             .write(true)
             .open(&parts.path)?;
         let size = file.metadata()?.len();
-        let mut magic = [0u8; 8];
-        if size < PARTS_HEADER
-            || read_exact_at(&file, &mut magic, 0).is_err()
-            || &magic != PARTS_MAGIC
-        {
-            file.set_len(0)?;
-            write_all_at(&file, PARTS_MAGIC, 0)?;
-            parts.end = PARTS_HEADER;
-            parts.file = Some(file);
-            return Ok(parts);
+        let mut header = [0u8; PARTS_FILE_HEADER as usize];
+        if size < PARTS_FILE_HEADER {
+            return Err(foreign_parts(&parts.path, "too short for a parts file"));
         }
-        let mut pos = PARTS_HEADER;
-        // At most one record per piece; the loop is bounded by the file size anyway.
-        while pos + PARTS_HEADER <= size {
+        read_exact_at(&file, &mut header, 0)?;
+        if header.get(..8) != Some(&PARTS_MAGIC[..])
+            || header.get(8..) != Some(&info_hash.as_bytes()[..])
+        {
+            return Err(foreign_parts(&parts.path, "not this torrent's parts file"));
+        }
+        let mut pos = PARTS_FILE_HEADER;
+        while pos < size {
+            if pos + PARTS_RECORD_HEADER > size {
+                break; // torn record header at the end
+            }
             let mut head = [0u8; 8];
             read_exact_at(&file, &mut head, pos)?;
             let [a, b, c, d, e, f, g, h] = head;
             let piece = u32::from_be_bytes([a, b, c, d]);
             let len = u32::from_be_bytes([e, f, g, h]);
-            let data_at = pos + PARTS_HEADER;
-            let ok = len != 0
+            let valid = len != 0
                 && len == layout.piece_size(piece)
-                && data_at + u64::from(len) <= size
                 && layout.is_boundary_piece(piece)
                 && !parts.index.contains_key(&piece);
-            if !ok {
-                break;
+            if !valid {
+                return Err(foreign_parts(&parts.path, "invalid record"));
+            }
+            let data_at = pos + PARTS_RECORD_HEADER;
+            if data_at + u64::from(len) > size {
+                break; // torn record data at the end
             }
             parts.index.insert(piece, data_at);
             pos = data_at + u64::from(len);
         }
         if pos != size {
+            // Only a torn last record of our own, verified file is trimmed.
             file.set_len(pos)?;
         }
         parts.end = pos;
@@ -219,14 +306,17 @@ impl Parts {
     fn put(&mut self, root: &Path, piece: u32, data: &[u8]) -> io::Result<()> {
         if self.file.is_none() {
             check_existing(root, &self.path)?;
+            // create_new: never clobber a file that appeared since open.
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&self.path)?;
-            write_all_at(&file, PARTS_MAGIC, 0)?;
-            self.end = PARTS_HEADER;
+            let mut header = Vec::with_capacity(PARTS_FILE_HEADER as usize);
+            header.extend_from_slice(PARTS_MAGIC);
+            header.extend_from_slice(self.info_hash.as_bytes());
+            write_all_at(&file, &header, 0)?;
+            self.end = PARTS_FILE_HEADER;
             self.index.clear();
             self.file = Some(file);
         }
@@ -235,13 +325,14 @@ impl Parts {
             return write_all_at(file, data, at);
         }
         let len = u32::try_from(data.len()).map_err(|_| invalid("piece too large"))?;
-        let mut head = [0u8; 8];
-        head[..4].copy_from_slice(&piece.to_be_bytes());
-        head[4..].copy_from_slice(&len.to_be_bytes());
+        let mut record = Vec::with_capacity(8 + data.len());
+        record.extend_from_slice(&piece.to_be_bytes());
+        record.extend_from_slice(&len.to_be_bytes());
+        record.extend_from_slice(data);
         let at = self.end;
-        write_all_at(file, &data_with_head(&head, data), at)?;
-        self.index.insert(piece, at + PARTS_HEADER);
-        self.end = at + PARTS_HEADER + u64::from(len);
+        write_all_at(file, &record, at)?;
+        self.index.insert(piece, at + PARTS_RECORD_HEADER);
+        self.end = at + PARTS_RECORD_HEADER + u64::from(len);
         Ok(())
     }
 
@@ -253,6 +344,7 @@ impl Parts {
         }
     }
 
+    /// Deletes the parts file. Only ever ours: a foreign one fails `load`.
     fn remove(&mut self) -> io::Result<()> {
         self.file = None;
         self.index.clear();
@@ -264,56 +356,68 @@ impl Parts {
     }
 }
 
-/// One buffer with the record header in front, so the record is one write.
-fn data_with_head(head: &[u8; 8], data: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(head.len() + data.len());
-    v.extend_from_slice(head);
-    v.extend_from_slice(data);
-    v
-}
-
 impl Storage {
-    /// Opens with every file wanted (`Normal`). See [`Storage::open_with_priorities`].
-    pub fn open(root: &Path, layout: Layout) -> io::Result<Self> {
-        let all = vec![FilePriority::Normal; layout.files().len()];
-        Self::open_with_priorities(root, layout, &all)
-    }
-
-    /// Creates `root` and every wanted file under it, sized with `set_len`
-    /// (zero length files too). Skipped files are not created, unless they
-    /// already exist, in which case they are kept and used. Refuses any file
-    /// whose resolved location is outside `root`, so a symlink cannot lead out.
-    /// `priorities` must have one entry per file.
-    pub fn open_with_priorities(
-        root: &Path,
-        layout: Layout,
-        priorities: &[FilePriority],
-    ) -> io::Result<Self> {
+    /// Creates the torrent directory and every wanted file under it. Owned
+    /// files are sized with `set_len` (zero length files too); foreign files
+    /// are only grown. Skipped files are not created, unless they already
+    /// exist, in which case they are used. Refuses a torrent directory or file
+    /// that resolves outside the download root (`PermissionDenied`), a
+    /// priority list of the wrong length or an owned index out of range
+    /// (`InvalidInput`), and a foreign parts file (`InvalidData`).
+    pub fn open(params: StorageParams, layout: Layout) -> io::Result<Self> {
         let count = layout.files().len();
+        let priorities = if params.priorities.is_empty() {
+            vec![FilePriority::Normal; count]
+        } else {
+            params.priorities
+        };
         if priorities.len() != count {
             return Err(invalid("one priority per file needed"));
         }
-        fs::create_dir_all(root)?;
-        let root = root.canonicalize()?;
+        let mut owned = vec![false; count];
+        for &i in &params.owned_files {
+            *owned
+                .get_mut(i as usize)
+                .ok_or_else(|| invalid("owned file index out of range"))? = true;
+        }
+
+        fs::create_dir_all(&params.download_root)?;
+        let download_root = params.download_root.canonicalize()?;
+        let rel = if params.torrent_root.is_absolute() {
+            params
+                .torrent_root
+                .strip_prefix(&params.download_root)
+                .or_else(|_| params.torrent_root.strip_prefix(&download_root))
+                .map_err(|_| escape(&params.torrent_root))?
+                .to_path_buf()
+        } else {
+            params.torrent_root.clone()
+        };
+        let root = walk_dirs(&download_root, &download_root, &rel)?;
+
         let mut on_disk = Vec::with_capacity(count);
         let mut paths = Vec::with_capacity(count);
-        for ((rel, len), prio) in layout.files().iter().zip(priorities) {
+        for (((rel, len), prio), own) in layout.files().iter().zip(&priorities).zip(&mut owned) {
             let plain = root.join(rel);
             if prio.is_wanted() || fs::symlink_metadata(&plain).is_ok() {
-                paths.push(create_file(&root, rel, *len)?);
+                let (path, is_owned) = create_file(&root, rel, *len, *own)?;
+                *own = is_owned;
+                paths.push(path);
                 on_disk.push(true);
             } else {
                 paths.push(plain);
                 on_disk.push(false);
             }
         }
-        let parts = Parts::load(&root, &layout)?;
+        let parts = Parts::load(&root, &layout, params.info_hash)?;
         Ok(Self {
             root,
+            download_root,
             layout,
             selection: RwLock::new(Selection {
-                priorities: priorities.to_vec(),
+                priorities,
                 on_disk,
+                owned,
                 paths,
             }),
             handles: Mutex::new(HashMap::new()),
@@ -341,9 +445,23 @@ impl Storage {
             .clone())
     }
 
+    /// Indexes of the files this torrent created, sorted. Persist them in
+    /// [`super::ResumeData::owned_files`] and pass them back on the next open.
+    pub fn owned_files(&self) -> io::Result<Vec<u32>> {
+        let sel = self.selection.read().map_err(|_| poisoned())?;
+        Ok(sel
+            .owned
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| **o)
+            .filter_map(|(i, _)| u32::try_from(i).ok())
+            .collect())
+    }
+
     /// Changes file priorities. A file switching to wanted that is not on
-    /// disk yet is created (with `set_len`) and the bytes held for it in the
-    /// parts file are copied in. Switching to `Skip` deletes nothing.
+    /// disk yet is created (same rules as [`Storage::open`]) and the bytes
+    /// held for it in the parts file are copied in. Switching to `Skip`
+    /// deletes nothing.
     pub fn set_priorities(&self, priorities: &[FilePriority]) -> io::Result<()> {
         let mut sel = self.selection.write().map_err(|_| poisoned())?;
         if priorities.len() != sel.priorities.len() {
@@ -358,12 +476,16 @@ impl Storage {
                 .files()
                 .get(i)
                 .ok_or_else(|| invalid("file index out of range"))?;
-            let path = create_file(&self.root, rel, *len)?;
+            let was_owned = sel.owned.get(i).copied().unwrap_or(false);
+            let (path, owned) = create_file(&self.root, rel, *len, was_owned)?;
             if let Some(slot) = sel.paths.get_mut(i) {
                 *slot = path;
             }
             if let Some(flag) = sel.on_disk.get_mut(i) {
                 *flag = true;
+            }
+            if let Some(flag) = sel.owned.get_mut(i) {
+                *flag = owned;
             }
             self.copy_held_bytes(&sel, i)?;
         }
@@ -506,7 +628,8 @@ impl Storage {
     }
 
     /// Reads piece `index` and compares its SHA-1 with `hash`. Data that is
-    /// not stored (a skipped piece, a missing file) counts as not matching.
+    /// not stored (a skipped piece, a missing file, a foreign file that is too
+    /// short) counts as not matching.
     pub fn verify_piece(&self, index: u32, hash: &[u8; 20]) -> io::Result<bool> {
         let size = self.layout.piece_size(index);
         if size == 0 {
@@ -514,7 +637,14 @@ impl Storage {
         }
         let data = match self.read(index, 0, size) {
             Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         };
         let got: [u8; 20] = Sha1::digest(&data).into();
@@ -542,26 +672,39 @@ impl Storage {
             .collect()
     }
 
-    /// Deletes every file of the torrent and the parts file, then any
-    /// directories left empty under the root, then the root itself if it is
-    /// empty. Missing files are fine.
+    /// Deletes every owned file of the torrent and the parts file, then any
+    /// directories left empty inside the torrent directory, then the torrent
+    /// directory itself if it is empty and is not the download root. Foreign
+    /// files are never deleted. Missing files are fine.
+    ///
+    /// Every file is tried even when some fail. If any could not be deleted,
+    /// the error (kind `Other`) names every such path with its cause; files
+    /// that failed stay known to this storage, so a retry tries them again.
     pub fn delete_files(&self) -> io::Result<()> {
         let mut sel = self.selection.write().map_err(|_| poisoned())?;
         // Windows cannot delete open files.
         self.handles.lock().map_err(|_| poisoned())?.clear();
-        self.parts()?.remove()?;
+        let mut failed: Vec<(PathBuf, io::Error)> = Vec::new();
+        {
+            let mut parts = self.parts()?;
+            if let Err(e) = parts.remove() {
+                failed.push((parts.path.clone(), e));
+            }
+        }
         let mut dirs = Vec::new();
         let sel = &mut *sel;
-        for (p, on_disk) in sel.paths.iter().zip(sel.on_disk.iter_mut()) {
-            // Only paths that passed the inside-root checks are touched.
-            if !*on_disk {
+        for ((p, on_disk), owned) in sel.paths.iter().zip(sel.on_disk.iter_mut()).zip(&sel.owned) {
+            // Only owned paths that passed the inside-root checks are touched.
+            if !*on_disk || !*owned {
                 continue;
             }
-            *on_disk = false;
             match fs::remove_file(p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Ok(()) => *on_disk = false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => *on_disk = false,
+                Err(e) => {
+                    failed.push((p.clone(), e));
+                    continue;
+                }
             }
             let mut d = p.parent();
             while let Some(dir) = d {
@@ -579,8 +722,21 @@ impl Storage {
         for d in dirs {
             let _ = fs::remove_dir(d);
         }
-        let _ = fs::remove_dir(&self.root);
-        Ok(())
+        if self.root != self.download_root {
+            let _ = fs::remove_dir(&self.root);
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = failed
+            .iter()
+            .map(|(p, e)| format!("{} ({e})", p.display()))
+            .collect();
+        Err(io::Error::other(format!(
+            "could not delete {} path(s): {}",
+            failed.len(),
+            list.join("; ")
+        )))
     }
 }
 

@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use waypoint_core::id::InfoHash;
 use waypoint_core::pieces::Bitfield;
-use waypoint_core::storage::disk::{Storage, verify_all};
-use waypoint_core::storage::{Layout, sanitise_path};
+use waypoint_core::storage::disk::{Storage, StorageParams, verify_all};
+use waypoint_core::storage::{FilePriority, Layout, parts_file_name, sanitise_path};
 use waypoint_core::testkit::{Rng, TorrentBuilder};
 
 /// A unique directory under the system temp dir, removed on drop.
@@ -37,6 +38,17 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Info hash used by every test storage.
+const IH: InfoHash = InfoHash([0x5a; 20]);
+
+/// Storage params with `dir` as the torrent directory and its parent (the
+/// system temp dir) as the download root.
+fn params(dir: &Path, priorities: &[FilePriority]) -> StorageParams {
+    let mut p = StorageParams::new(dir.parent().unwrap(), dir, IH);
+    p.priorities = priorities.to_vec();
+    p
 }
 
 fn strings(parts: &[&str]) -> Vec<String> {
@@ -127,7 +139,7 @@ fn hostile_paths_stay_inside_root() {
         (strings(&["dir.", "x "]), 3),
     ];
     let layout = Layout::new(&files, 4).unwrap();
-    let storage = Storage::open(&root, layout).unwrap();
+    let storage = Storage::open(params(&root, &[]), layout).unwrap();
     storage.write_piece(0, b"abcd").unwrap();
     // Only `t` exists in the temp dir.
     let entries: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
@@ -165,7 +177,7 @@ fn write_then_read_back_across_files() {
     let data = rng.bytes(total as usize);
     let pl = 16u32;
     let layout = Layout::new(&files, pl).unwrap();
-    let storage = Storage::open(tmp.path(), layout).unwrap();
+    let storage = Storage::open(params(tmp.path(), &[]), layout).unwrap();
 
     // Files exist up front at full size, zero length ones too.
     for (i, &l) in sizes.iter().enumerate() {
@@ -212,9 +224,12 @@ fn write_then_read_back_across_files() {
     assert!(stats.iter().all(|s| s.1 > 0));
 
     // Reopening keeps the data.
+    // Reopen as the engine does, passing the files this torrent owns.
+    let mut p = params(tmp.path(), &[]);
+    p.owned_files = storage.owned_files().unwrap();
     drop(storage);
     let layout = Layout::new(&files, pl).unwrap();
-    let storage = Storage::open(tmp.path(), layout).unwrap();
+    let storage = Storage::open(p, layout).unwrap();
     assert_eq!(storage.read(1, 0, 16).unwrap(), &data[16..32]);
 
     storage.delete_files().unwrap();
@@ -246,7 +261,7 @@ fn verify_intact_and_damaged() {
     let layout = Layout::new(&files, built.piece_length).unwrap();
     let count = layout.piece_count();
     assert_eq!(count as usize, built.pieces.len());
-    let storage = Arc::new(Storage::open(tmp.path(), layout).unwrap());
+    let storage = Arc::new(Storage::open(params(tmp.path(), &[]), layout).unwrap());
     let hashes = Arc::new(built.pieces.clone());
     let rt = runtime();
 
@@ -310,7 +325,7 @@ fn verify_single_file_torrent() {
         .map(|(p, d)| (p.clone(), d.len() as u64))
         .collect();
     let layout = Layout::new(&files, built.piece_length).unwrap();
-    let storage = Arc::new(Storage::open(tmp.path(), layout).unwrap());
+    let storage = Arc::new(Storage::open(params(tmp.path(), &[]), layout).unwrap());
     std::fs::write(tmp.path().join("one.iso"), &built.data).unwrap();
     let bf = runtime()
         .block_on(verify_all(storage, Arc::new(built.pieces.clone()), None))
@@ -330,7 +345,7 @@ fn symlink_out_of_root_is_refused() {
     // A directory symlink leading out.
     std::os::unix::fs::symlink(&outside, root.join("evil")).unwrap();
     let layout = Layout::new(&[(strings(&["evil", "x"]), 4)], 4).unwrap();
-    let err = Storage::open(&root, layout).unwrap_err();
+    let err = Storage::open(params(&root, &[]), layout).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(!outside.join("x").exists());
 
@@ -338,7 +353,7 @@ fn symlink_out_of_root_is_refused() {
     std::fs::write(outside.join("target"), b"keep").unwrap();
     std::os::unix::fs::symlink(outside.join("target"), root.join("f")).unwrap();
     let layout = Layout::new(&[(strings(&["f"]), 4)], 4).unwrap();
-    assert!(Storage::open(&root, layout).is_err());
+    assert!(Storage::open(params(&root, &[]), layout).is_err());
     assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"keep");
 }
 
@@ -379,7 +394,7 @@ fn skipped_middle_file() {
             Some(Normal)
         ]
     );
-    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    let storage = Arc::new(Storage::open(params(tmp.path(), &prios), layout).unwrap());
     assert!(tmp.path().join("a.bin").is_file());
     assert!(tmp.path().join("c.bin").is_file());
     assert!(!tmp.path().join("mid").exists());
@@ -389,7 +404,7 @@ fn skipped_middle_file() {
         assert_eq!(r.is_ok(), w.is_some(), "piece {i}");
     }
     assert!(!tmp.path().join("mid").exists());
-    assert!(tmp.path().join(".waypoint.parts").is_file());
+    assert!(tmp.path().join(parts_file_name(&IH)).is_file());
 
     let bf = rt
         .block_on(verify_all(storage.clone(), hashes.clone(), None))
@@ -406,9 +421,12 @@ fn skipped_middle_file() {
     assert_eq!(storage.file_stats().unwrap()[1], (0, 0));
 
     // The parts file survives a reopen.
+    // Reopen as the engine does, passing the files this torrent owns.
+    let mut p = params(tmp.path(), &prios);
+    p.owned_files = storage.owned_files().unwrap();
     drop(storage);
     let layout = Layout::new(&files, 32).unwrap();
-    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    let storage = Arc::new(Storage::open(p, layout).unwrap());
     let bf = rt
         .block_on(verify_all(storage.clone(), hashes.clone(), None))
         .unwrap();
@@ -433,9 +451,12 @@ fn skipped_middle_file() {
     // Skipping again keeps the data, and a reopen with Skip still uses the file.
     storage.set_priorities(&prios).unwrap();
     assert!(b_path.is_file());
+    // Reopen as the engine does, passing the files this torrent owns.
+    let mut p = params(tmp.path(), &prios);
+    p.owned_files = storage.owned_files().unwrap();
     drop(storage);
     let layout = Layout::new(&files, 32).unwrap();
-    let storage = Arc::new(Storage::open_with_priorities(tmp.path(), layout, &prios).unwrap());
+    let storage = Arc::new(Storage::open(p, layout).unwrap());
     let bf = rt
         .block_on(verify_all(storage.clone(), hashes, None))
         .unwrap();
@@ -452,6 +473,8 @@ fn skipped_middle_file() {
         paused: false,
         subdir: None,
         file_priorities: prios.to_vec(),
+        save_path: Some(storage.root().to_string_lossy().into_owned()),
+        owned_files: storage.owned_files().unwrap(),
     };
     assert_eq!(ResumeData::decode(&resume.encode()).unwrap(), resume);
 
@@ -464,10 +487,242 @@ fn priorities_must_match_file_count() {
     use waypoint_core::storage::FilePriority::*;
     let tmp = TempDir::new("prio-count");
     let layout = Layout::new(&[(strings(&["a"]), 4), (strings(&["b"]), 4)], 4).unwrap();
-    assert!(Storage::open_with_priorities(tmp.path(), layout.clone(), &[Normal]).is_err());
-    let storage = Storage::open_with_priorities(tmp.path(), layout, &[Normal, Skip]).unwrap();
+    assert!(Storage::open(params(tmp.path(), &[Normal]), layout.clone()).is_err());
+    let storage = Storage::open(params(tmp.path(), &[Normal, Skip]), layout).unwrap();
     assert!(storage.set_priorities(&[Normal]).is_err());
     // A piece wholly in a skipped file is refused.
     assert!(storage.write_piece(1, b"abcd").is_err());
     assert!(!storage.verify_piece(1, &[0; 20]).unwrap());
+}
+
+/// One file cannot be deleted: every other file and the parts file still go,
+/// the error names only the stuck path, and a retry finishes the job.
+#[test]
+fn delete_files_tries_everything() {
+    use waypoint_core::storage::FilePriority::*;
+
+    let tmp = TempDir::new("delete");
+    // a[0..6] locked/b[6..12] mid[12..18] c[18..24], 4 byte pieces. `mid` is
+    // skipped; piece 4 straddles mid and c, so the parts file is used.
+    let files = vec![
+        (strings(&["a.bin"]), 6),
+        (strings(&["locked", "b.bin"]), 6),
+        (strings(&["mid.bin"]), 6),
+        (strings(&["c.bin"]), 6),
+    ];
+    let layout = Layout::new(&files, 4).unwrap();
+    let storage =
+        Storage::open(params(tmp.path(), &[Normal, Normal, Skip, Normal]), layout).unwrap();
+    let data = Rng::new(1).bytes(24);
+    for p in [0u32, 1, 2, 4, 5] {
+        storage
+            .write_piece(p, &data[p as usize * 4..p as usize * 4 + 4])
+            .unwrap();
+    }
+    let parts = tmp.path().join(parts_file_name(&IH));
+    let stuck = tmp.path().join("locked").join("b.bin");
+    assert!(parts.is_file());
+
+    // Make `b.bin` impossible to delete.
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&stuck)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let locked_dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp.path().join("locked");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory permissions; nothing to test then.
+        if std::fs::write(dir.join("probe"), b"x").is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        dir
+    };
+
+    let err = storage.delete_files().unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("b.bin"), "{msg}");
+    assert!(msg.contains("1 path"), "{msg}");
+    assert!(!msg.contains("a.bin") && !msg.contains("c.bin"), "{msg}");
+    assert!(!tmp.path().join("a.bin").exists());
+    assert!(!tmp.path().join("c.bin").exists());
+    assert!(!parts.exists());
+    assert!(stuck.exists());
+
+    #[cfg(windows)]
+    drop(guard);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    storage.delete_files().unwrap();
+    assert!(!stuck.exists());
+    assert!(!tmp.path().exists());
+}
+
+/// A file that existed before the torrent is never shrunk or deleted, and
+/// its bytes are hash checked like any other data.
+#[test]
+fn foreign_files_are_never_shrunk_or_deleted() {
+    let tmp = TempDir::new("foreign");
+    let victim = tmp.path().join("victim.txt");
+    let short = tmp.path().join("short.txt");
+    std::fs::write(&victim, vec![7u8; 100]).unwrap();
+    std::fs::write(&short, b"abc").unwrap();
+    let files = vec![
+        (strings(&["victim.txt"]), 10),
+        (strings(&["short.txt"]), 6),
+        (strings(&["new.bin"]), 4),
+    ];
+    let layout = Layout::new(&files, 4).unwrap();
+    let storage = Storage::open(params(tmp.path(), &[]), layout).unwrap();
+    // Not shrunk; the short one only grown.
+    assert_eq!(std::fs::read(&victim).unwrap(), vec![7u8; 100]);
+    assert_eq!(std::fs::read(&short).unwrap(), b"abc\0\0\0");
+    assert_eq!(storage.owned_files().unwrap(), vec![2]);
+    // Its bytes are hash checked: piece 0 is victim[0..4] = 7 7 7 7.
+    let sha = |d: &[u8]| -> [u8; 20] {
+        use sha1::Digest;
+        sha1::Sha1::digest(d).into()
+    };
+    assert!(storage.verify_piece(0, &sha(&[7; 4])).unwrap());
+    assert!(!storage.verify_piece(1, &sha(&[0; 4])).unwrap());
+
+    storage.delete_files().unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), vec![7u8; 100]);
+    assert!(short.exists());
+    assert!(!tmp.path().join("new.bin").exists());
+
+    // Listed as owned by an earlier session: sized exactly and deletable.
+    let layout = Layout::new(&files, 4).unwrap();
+    let mut p = params(tmp.path(), &[]);
+    p.owned_files = vec![0];
+    let storage = Storage::open(p, layout).unwrap();
+    assert_eq!(std::fs::metadata(&victim).unwrap().len(), 10);
+    assert_eq!(storage.owned_files().unwrap(), vec![0, 2]);
+    storage.delete_files().unwrap();
+    assert!(!victim.exists());
+
+    let mut p = params(tmp.path(), &[]);
+    p.owned_files = vec![3];
+    assert!(Storage::open(p, Layout::new(&files, 4).unwrap()).is_err());
+}
+
+/// a[0..6] b[6..12], b skipped: piece 1 straddles them and goes to the parts file.
+fn parts_setup(tmp: &TempDir) -> (Vec<(Vec<String>, u64)>, Vec<u8>) {
+    let files = vec![(strings(&["a"]), 6), (strings(&["b"]), 6)];
+    let data = Rng::new(4).bytes(12);
+    let layout = Layout::new(&files, 4).unwrap();
+    let prios = [FilePriority::Normal, FilePriority::Skip];
+    let storage = Storage::open(params(tmp.path(), &prios), layout).unwrap();
+    storage.write_piece(0, &data[..4]).unwrap();
+    storage.write_piece(1, &data[4..8]).unwrap();
+    (files, data)
+}
+
+#[test]
+fn foreign_or_damaged_parts_file_is_refused_untouched() {
+    use FilePriority::*;
+    let tmp = TempDir::new("parts");
+    let (files, data) = parts_setup(&tmp);
+    let parts = tmp.path().join(parts_file_name(&IH));
+    let good = std::fs::read(&parts).unwrap();
+    let open = || {
+        Storage::open(
+            params(tmp.path(), &[Normal, Skip]),
+            Layout::new(&files, 4).unwrap(),
+        )
+    };
+
+    // A torn last record of our own file is trimmed; the data before it survives.
+    let mut torn = good.clone();
+    torn.extend_from_slice(&[0, 0, 0]);
+    std::fs::write(&parts, &torn).unwrap();
+    let storage = open().unwrap();
+    assert_eq!(storage.read(1, 0, 4).unwrap(), &data[4..8]);
+    drop(storage);
+    assert_eq!(std::fs::read(&parts).unwrap(), good);
+
+    let mut bad_record = good.clone();
+    bad_record.extend_from_slice(&[0, 0, 0, 9, 0, 0, 0, 4, 1, 2, 3, 4]);
+    let mut other_hash = good.clone();
+    other_hash[8] ^= 1;
+    let mut bad_magic = good.clone();
+    bad_magic[0] = b'X';
+    for bytes in [bad_record, other_hash, bad_magic, b"hello".to_vec()] {
+        std::fs::write(&parts, &bytes).unwrap();
+        let err = open().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert_eq!(std::fs::read(&parts).unwrap(), bytes);
+    }
+
+    // Another torrent in the same directory uses its own parts file.
+    std::fs::write(&parts, &good).unwrap();
+    let other = InfoHash([0x11; 20]);
+    assert_ne!(parts_file_name(&other), parts_file_name(&IH));
+    let mut p = params(tmp.path(), &[Normal, Skip]);
+    p.info_hash = other;
+    let s2 = Storage::open(p, Layout::new(&files, 4).unwrap()).unwrap();
+    assert_eq!(
+        s2.read(1, 0, 4).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(std::fs::read(&parts).unwrap(), good);
+}
+
+#[test]
+fn torrent_root_must_stay_inside_download_root() {
+    let tmp = TempDir::new("confine");
+    let dl = tmp.path().join("dl");
+    let layout = || Layout::new(&[(strings(&["x"]), 1)], 4).unwrap();
+    for torrent_root in [
+        tmp.path().join("elsewhere"),
+        PathBuf::from("../escape"),
+        dl.join("..").join("escape"),
+    ] {
+        let p = StorageParams::new(&dl, &torrent_root, IH);
+        let err = Storage::open(p, layout()).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{torrent_root:?}"
+        );
+    }
+    assert!(!tmp.path().join("escape").exists());
+    assert!(!tmp.path().join("elsewhere").exists());
+
+    // Relative and absolute forms inside the root both work.
+    let s = Storage::open(StorageParams::new(&dl, "sub/t", IH), layout()).unwrap();
+    assert!(dl.join("sub").join("t").join("x").is_file());
+    s.delete_files().unwrap();
+    assert!(!dl.join("sub").join("t").exists());
+    // A torrent stored directly in the download root never removes the root.
+    let s = Storage::open(StorageParams::new(&dl, &dl, IH), layout()).unwrap();
+    s.delete_files().unwrap();
+    assert!(dl.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_torrent_root_is_refused() {
+    let tmp = TempDir::new("rootlink");
+    let dl = tmp.path().join("dl");
+    let secret = tmp.path().join("secret");
+    std::fs::create_dir_all(&dl).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::os::unix::fs::symlink(&secret, dl.join("foo")).unwrap();
+    let layout = Layout::new(&[(strings(&["x"]), 1)], 4).unwrap();
+    let err = Storage::open(StorageParams::new(&dl, dl.join("foo"), IH), layout).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!secret.join("x").exists());
 }
