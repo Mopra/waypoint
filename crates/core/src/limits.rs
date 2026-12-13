@@ -35,12 +35,21 @@ pub const HTTP_REDIRECTS_MAX: usize = 3;
 /// Torrent and file name length shown to users and agents.
 pub const DISPLAY_TEXT_MAX: usize = 256;
 
+/// Outbound TCP connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for the BitTorrent and MSE handshakes.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// A peer that sends nothing for this long is dropped.
 pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Keep-alive is sent after this long without other traffic.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
+/// A block request not answered in this time is given to another peer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time for one HTTP or HTTPS tracker announce.
 pub const TRACKER_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often the choker re-evaluates.
 pub const CHOKE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the optimistic unchoke rotates.
 pub const OPTIMISTIC_INTERVAL: Duration = Duration::from_secs(30);
+/// How often changed resume data is saved.
 pub const RESUME_SAVE_INTERVAL: Duration = Duration::from_secs(30);
