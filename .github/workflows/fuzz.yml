@@ -1,0 +1,59 @@
+name: Fuzz
+
+# Weekly coverage guided fuzzing of every parser that reads untrusted bytes.
+# Each target runs for one hour on Linux. A crash fails the job and uploads
+# the input that caused it.
+
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - bencode_decode
+          - dht_krpc
+          - magnet_parse
+          - metainfo_parse
+          - mse_initiator
+          - mse_receiver
+          - peer_decoder
+          - peer_ext
+          - peer_handshake
+          - resume_decode
+          - sanitise_path
+          - tracker_http
+          - tracker_udp
+          - utp_packet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run
+        working-directory: fuzz
+        run: |
+          mkdir -p work/${{ matrix.target }}
+          cargo fuzz run ${{ matrix.target }} work/${{ matrix.target }} corpus/${{ matrix.target }} -- -max_total_time=3600 -timeout=10
+      - name: Upload crash input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
