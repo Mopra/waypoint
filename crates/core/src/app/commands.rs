@@ -15,7 +15,7 @@ use super::model::{
 };
 use super::{AppError, Origin, load_source, resolve_id};
 use crate::engine::{EngineCommand, EngineHandle, Selection};
-use crate::storage::sanitise_path;
+use crate::storage::{FilePriority, sanitise_path};
 
 /// Longest subdirectory argument accepted, in bytes.
 pub const SUBDIR_MAX: usize = 1024;
@@ -76,6 +76,17 @@ pub enum Command {
     },
     /// Hash the data of one torrent again.
     Recheck(String),
+    /// Set the download priority of some files of one torrent, by the index
+    /// the `Files` query shows. `Skip` stops further downloads of a file and
+    /// never deletes bytes already on disk.
+    SetFilePriority {
+        /// Id or unique prefix.
+        id: String,
+        /// File indexes, at least one. Duplicates are ignored.
+        files: Vec<usize>,
+        /// The new priority.
+        priority: FilePriority,
+    },
     /// Change one setting (see `model::SETTING_KEYS`).
     SetConfig {
         /// Setting key.
@@ -157,6 +168,19 @@ pub async fn execute(
             EngineCommand::ChangeSettings(changes)
         }
         Command::Recheck(id) => EngineCommand::Recheck(resolve_id(&snapshot, &id)?),
+        Command::SetFilePriority {
+            id,
+            files,
+            priority,
+        } => {
+            let id = resolve_id(&snapshot, &id)?;
+            let count = snapshot.torrent(id).map_or(0, |t| t.files.len());
+            let files = check_file_indexes(&files, count)?;
+            EngineCommand::SetFilePriorities {
+                id,
+                files: files.into_iter().map(|i| (i, priority)).collect(),
+            }
+        }
         Command::SetConfig { key, value } => {
             let change = SettingChange::parse(&key, &value).map_err(AppError::Invalid)?;
             if origin == Origin::Mcp && change.is_security_sensitive() {
@@ -199,6 +223,29 @@ fn check_limit(n: u32) -> Result<u32, AppError> {
     Ok(n)
 }
 
+/// File indexes must name files of a torrent whose file list is known.
+/// Returns them sorted, without duplicates.
+pub fn check_file_indexes(files: &[usize], file_count: usize) -> Result<Vec<usize>, AppError> {
+    if file_count == 0 {
+        return Err(AppError::Invalid(
+            "the file list is not known yet (metadata is still being fetched)".into(),
+        ));
+    }
+    if files.is_empty() {
+        return Err(AppError::Invalid("give at least one file index".into()));
+    }
+    if let Some(bad) = files.iter().find(|i| **i >= file_count) {
+        return Err(AppError::Invalid(format!(
+            "file index {bad} is out of range, the torrent has {file_count} files (0 to {})",
+            file_count - 1
+        )));
+    }
+    let mut out = files.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 fn select(snapshot: &Snapshot, target: &Target) -> Result<Selection, AppError> {
     match target {
         Target::All => Ok(Selection::All),
@@ -215,14 +262,22 @@ mod tests {
     use crate::id::InfoHash;
     use crate::testkit::TorrentBuilder;
 
+    /// A fresh engine in its own directories, so parallel tests never share
+    /// persisted torrents. No DHT, any free port.
     async fn engine_with(settings: Settings) -> EngineHandle {
-        let dir = std::env::temp_dir();
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wp-app-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         Engine::start(EngineConfig {
             settings: Settings {
-                download_root: dir.join("wp-test-root"),
+                download_root: dir.join("root"),
+                dht: false,
+                listen_port: 0,
                 ..settings
             },
-            data_dir: dir.join("wp-test-data"),
+            data_dir: dir.join("data"),
             config_file: None,
         })
         .await
@@ -477,6 +532,8 @@ mod tests {
             ("encryption", "prefer"),
             ("privacy", "standard"),
             ("bind_address", "127.0.0.1"),
+            ("proxy", "socks5://127.0.0.1:9050"),
+            ("transport", "tcp"),
             ("mcp_allow_delete_data", "true"),
         ] {
             let cmd = Command::SetConfig {
@@ -590,6 +647,117 @@ mod tests {
             execute(&e, Origin::Cli, Command::Pause(Target::All)).await,
             Err(AppError::Engine(_))
         ));
+    }
+
+    #[test]
+    fn file_index_rules() {
+        assert_eq!(check_file_indexes(&[2, 0, 2], 3).unwrap(), vec![0, 2]);
+        assert!(matches!(
+            check_file_indexes(&[3], 3),
+            Err(AppError::Invalid(ref m)) if m.contains("out of range")
+        ));
+        assert!(check_file_indexes(&[], 3).is_err());
+        assert!(matches!(
+            check_file_indexes(&[0], 0),
+            Err(AppError::Invalid(ref m)) if m.contains("not known yet")
+        ));
+        assert!(check_file_indexes(&[usize::MAX], 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn set_file_priority_validates_indexes() {
+        let e = engine().await;
+        let built = TorrentBuilder::new("multi")
+            .file(&["a.bin"], vec![1u8; 100])
+            .file(&["dir", "b.bin"], vec![2u8; 50])
+            .announce("http://t.example/a")
+            .build();
+        let path = std::env::temp_dir().join(format!(
+            "wp-app-prio-{}-{}.torrent",
+            std::process::id(),
+            built.info_hash.to_hex()
+        ));
+        std::fs::write(&path, &built.torrent_bytes).unwrap();
+        let id = TorrentId::from(built.info_hash);
+        execute(
+            &e,
+            Origin::Cli,
+            Command::AddTorrent {
+                source: TorrentSource::File(path),
+                subdir: None,
+                paused: true,
+            },
+        )
+        .await
+        .unwrap();
+        let set = |files: Vec<usize>, priority| Command::SetFilePriority {
+            id: id.short(8),
+            files,
+            priority,
+        };
+        for origin in [Origin::Cli, Origin::Mcp] {
+            execute(&e, origin, set(vec![1, 0, 1], FilePriority::Skip))
+                .await
+                .unwrap();
+            execute(&e, origin, set(vec![0], FilePriority::High))
+                .await
+                .unwrap();
+            assert!(matches!(
+                execute(&e, origin, set(vec![2], FilePriority::Normal)).await,
+                Err(AppError::Invalid(_))
+            ));
+            assert!(matches!(
+                execute(&e, origin, set(vec![], FilePriority::Normal)).await,
+                Err(AppError::Invalid(_))
+            ));
+        }
+        let missing = Command::SetFilePriority {
+            id: "ff".repeat(20),
+            files: vec![0],
+            priority: FilePriority::Skip,
+        };
+        if e.snapshot()
+            .torrent(TorrentId::from(InfoHash([0xff; 20])))
+            .is_none()
+        {
+            assert!(matches!(
+                execute(&e, Origin::Cli, missing).await,
+                Err(AppError::NotFound(_))
+            ));
+        }
+
+        // A magnet without metadata has no file list yet.
+        let hash = "d12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        let magnet = Command::AddTorrent {
+            source: TorrentSource::Magnet(format!("magnet:?xt=urn:btih:{hash}")),
+            subdir: None,
+            paused: true,
+        };
+        execute(&e, Origin::Cli, magnet).await.unwrap();
+        let early = Command::SetFilePriority {
+            id: hash.into(),
+            files: vec![0],
+            priority: FilePriority::Skip,
+        };
+        assert!(matches!(
+            execute(&e, Origin::Cli, early).await,
+            Err(AppError::Invalid(ref m)) if m.contains("not known yet")
+        ));
+    }
+
+    #[test]
+    fn set_file_priority_serde() {
+        let cmd = Command::SetFilePriority {
+            id: "ab".into(),
+            files: vec![0, 3],
+            priority: FilePriority::High,
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            json,
+            r#"{"set_file_priority":{"id":"ab","files":[0,3],"priority":"high"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
     }
 
     #[test]
