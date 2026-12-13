@@ -544,10 +544,10 @@ pub fn join_path(components: &[String]) -> SwarmText {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Encryption {
-    /// RC4 only; plaintext peers are refused.
+    /// RC4 only; plaintext peers are refused. The default (PLAN 4.2).
+    #[default]
     Require,
     /// Offer RC4 and plaintext, pick RC4 when offered.
-    #[default]
     Prefer,
 }
 
@@ -624,7 +624,7 @@ impl Default for Settings {
         Self {
             download_root: PathBuf::new(),
             listen_port: 6881,
-            encryption: Encryption::Prefer,
+            encryption: Encryption::Require,
             privacy: Privacy::Standard,
             dht: true,
             down_limit_kib: 0,
@@ -1046,6 +1046,7 @@ mod tests {
     #[test]
     fn settings_round_trip_and_defaults() {
         let s = Settings::default();
+        assert_eq!(s.encryption, Encryption::Require);
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
         let partial: Settings = serde_json::from_str("{\"auto_start\": false}").unwrap();

@@ -56,6 +56,15 @@ fn settings(dir: &Path, enc: Encryption) -> Settings {
 }
 
 async fn start(dir: &Path, s: Settings, transport: OutTransport) -> EngineHandle {
+    start_opts(dir, s, transport, false).await
+}
+
+async fn start_opts(
+    dir: &Path,
+    s: Settings,
+    transport: OutTransport,
+    plaintext: bool,
+) -> EngineHandle {
     Engine::start_with(
         EngineConfig {
             settings: s,
@@ -64,7 +73,7 @@ async fn start(dir: &Path, s: Settings, transport: OutTransport) -> EngineHandle
         },
         EngineOptions {
             transport: Some(transport),
-            plaintext: false,
+            plaintext,
         },
     )
     .await
@@ -211,14 +220,46 @@ async fn transfer(enc: Encryption, transport: OutTransport) {
     } else {
         PeerTransport::Tcp
     };
-    assert!(peers.iter().all(|p| p.transport == want), "{peers:?}");
+    assert!(
+        peers
+            .iter()
+            .filter(|p| !p.flags.incoming)
+            .all(|p| p.transport == want),
+        "{peers:?}"
+    );
     shutdown(a).await;
     shutdown(b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_engines_plaintext_prefer() {
+async fn two_engines_prefer() {
     transfer(Encryption::Prefer, OutTransport::Tcp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefer_seeder_accepts_a_plaintext_peer() {
+    let built = multi("plainpeer", 8, &[200_000], 32 * 1024);
+    let (a, id) = seeder("plainpeer", &built, Encryption::Prefer).await;
+    let dir = temp("plainpeer-b");
+    let e = start_opts(
+        &dir,
+        settings(&dir, Encryption::Prefer),
+        OutTransport::Tcp,
+        true,
+    )
+    .await;
+    let b = Node { e, dir };
+    add(&b, &built, false).await;
+    connect(&b, id, &a).await;
+    wait(&b, "a plaintext peer", 10, |s| {
+        s.torrent(id).is_some_and(|t| !t.peers.is_empty())
+    })
+    .await;
+    assert!(b.view(id).peers.iter().all(|p| !p.encrypted));
+    wait_state(&b, id, TorrentState::Seeding, 20).await;
+    check_files(&built, "plainpeer", &b.root(), &[]);
+    shutdown(a).await;
+    shutdown(b).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
