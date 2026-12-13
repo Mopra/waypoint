@@ -53,6 +53,11 @@ const BOOK_MAX: usize = 2000;
 const PIPELINE_MAX: usize = 512;
 /// ut_pex messages are sent at most this often per peer.
 const PEX_INTERVAL_MS: u64 = 60_000;
+/// Received ut_pex messages closer together than this are ignored (a little
+/// slack under the minute BEP 11 asks for).
+const PEX_RECV_MIN_MS: u64 = 50_000;
+/// Addresses taken from one tracker response or one DHT lookup.
+const PEERS_PER_SOURCE: usize = 200;
 /// Announce interval bounds.
 const ANNOUNCE_MIN_MS: u64 = 60_000;
 const ANNOUNCE_MAX_MS: u64 = 3_600_000;
@@ -217,6 +222,8 @@ struct PeerConn {
     ext: Option<ExtHandshake>,
     pex_sent: HashSet<SocketAddr>,
     pex_last_ms: Option<u64>,
+    /// When we last took a ut_pex message from this peer.
+    pex_recv_ms: Option<u64>,
     meta_request: Option<(u32, u64)>,
     meta_rejected: bool,
 }
@@ -230,6 +237,8 @@ struct BookEntry {
     /// Known to have every piece (PEX flag or a bitfield seen before): not
     /// worth a connection while we seed too.
     seed: bool,
+    /// When it was learned, for eviction.
+    added_ms: u64,
 }
 
 struct TrackerState {
@@ -240,6 +249,13 @@ struct TrackerState {
     seeders: Option<u32>,
     leechers: Option<u32>,
     peers: u32,
+}
+
+/// A piece being assembled in memory, reserved in full when it is opened.
+struct PieceBuf {
+    data: Vec<u8>,
+    /// Last time a block for it arrived (or it was opened), in ms.
+    touched_ms: u64,
 }
 
 struct Ready {
@@ -272,7 +288,7 @@ pub(crate) struct Torrent {
     deferred: Option<(Metainfo, Vec<FilePriority>)>,
     serve: Arc<ServeState>,
     resume: Option<ResumeData>,
-    buffers: HashMap<u32, Vec<u8>>,
+    buffers: HashMap<u32, PieceBuf>,
     hashing: HashSet<u32>,
     contributors: HashMap<u32, BTreeMap<u32, (PeerKey, IpAddr)>>,
     suspects: HashMap<u32, Vec<(u32, IpAddr, [u8; 20])>>,
@@ -748,10 +764,73 @@ impl Torrent {
     }
 
     fn drop_all_buffers(&mut self) {
-        let freed: usize = self.buffers.values().map(Vec::len).sum();
-        self.shared.piece_mem.fetch_sub(freed, Ordering::Relaxed);
-        self.buffers.clear();
+        let keys: Vec<u32> = self.buffers.keys().copied().collect();
+        for i in keys {
+            self.drop_buffer(i);
+        }
         self.contributors.clear();
+    }
+
+    /// Frees a piece buffer and its memory reservation.
+    fn drop_buffer(&mut self, index: u32) -> Option<Vec<u8>> {
+        let b = self.buffers.remove(&index)?;
+        self.shared
+            .piece_mem
+            .fetch_sub(b.data.len(), Ordering::Relaxed);
+        self.contributors.remove(&index);
+        Some(b.data)
+    }
+
+    /// Opens (and reserves memory for) the buffer of a piece about to be
+    /// requested, unless it is open already.
+    fn open_buffer(&mut self, index: u32, now: u64) {
+        let Some(r) = self.ready.as_ref() else {
+            return;
+        };
+        if self.buffers.contains_key(&index) {
+            return;
+        }
+        let size = r.storage.layout().piece_size(index) as usize;
+        self.shared.piece_mem.fetch_add(size, Ordering::Relaxed);
+        self.buffers.insert(
+            index,
+            PieceBuf {
+                data: vec![0u8; size],
+                touched_ms: now,
+            },
+        );
+    }
+
+    /// Frees buffers of pieces nobody has sent a block for in a long time
+    /// (their requests timed out): the picker wants all their blocks again.
+    fn expire_buffers(&mut self, now: u64) {
+        let limit = tick_ms(limits::REQUEST_TIMEOUT) * 2;
+        let stale: Vec<u32> = self
+            .buffers
+            .iter()
+            .filter(|(i, b)| !self.hashing.contains(i) && now.saturating_sub(b.touched_ms) > limit)
+            .map(|(i, _)| *i)
+            .collect();
+        for i in stale {
+            self.drop_buffer(i);
+            if let Some(r) = self.ready.as_mut() {
+                r.picker.piece_failed(i);
+            }
+        }
+    }
+
+    /// Sends `cancel` for released or duplicate requests, one message per peer.
+    fn send_cancels(&mut self, cancels: Vec<(PeerKey, BlockRef)>) {
+        let mut per_peer: HashMap<PeerKey, Vec<BlockRef>> = HashMap::new();
+        for (k, b) in cancels {
+            per_peer.entry(k).or_default().push(b);
+        }
+        for (k, blocks) in per_peer {
+            if let Some(p) = self.peers.get_mut(&k) {
+                p.inflight = p.inflight.saturating_sub(blocks.len());
+                let _ = p.tx.try_send(PeerCmd::Cancel(blocks));
+            }
+        }
     }
 
     // The task loop
@@ -950,27 +1029,59 @@ impl Torrent {
 
     // Peers
 
+    /// Adds an address the user gave (a command, a magnet's `x.pe`): taken
+    /// as is.
     fn learn(&mut self, addr: SocketAddr) {
-        self.learn_peer(addr, false);
+        self.learn_peer(addr, false, true);
     }
 
-    /// Adds an address to the book; `seed` marks it as a known seed.
-    fn learn_peer(&mut self, addr: SocketAddr, seed: bool) {
+    /// Adds an address from the swarm (tracker, PEX, DHT, an inbound peer's
+    /// listen port). `seed` marks it as a known seed.
+    fn learn_swarm(&mut self, addr: SocketAddr, seed: bool) {
+        self.learn_peer(addr, seed, false);
+    }
+
+    fn learn_peer(&mut self, addr: SocketAddr, seed: bool, trusted: bool) {
         if addr.port() == 0 || addr.ip().is_unspecified() || self.is_self(addr) {
+            return;
+        }
+        if !trusted && !swarm_addr_ok(&addr, self.shared.net().bind_address) {
             return;
         }
         if let Some(e) = self.book.get_mut(&addr) {
             e.seed |= seed;
             return;
         }
-        if self.book.len() < BOOK_MAX {
-            self.book.insert(
-                addr,
-                BookEntry {
-                    seed,
-                    ..BookEntry::default()
-                },
-            );
+        if self.book.len() >= BOOK_MAX && !self.evict_one() {
+            return;
+        }
+        let added_ms = self.now();
+        self.book.insert(
+            addr,
+            BookEntry {
+                seed,
+                added_ms,
+                ..BookEntry::default()
+            },
+        );
+    }
+
+    /// Makes room in a full address book: drops the entry with the most
+    /// failures, the oldest among equals, never one in use. False when all
+    /// are in use.
+    fn evict_one(&mut self) -> bool {
+        let victim = self
+            .book
+            .iter()
+            .filter(|(_, e)| !e.connected && !e.connecting)
+            .max_by_key(|(_, e)| (e.failures, std::cmp::Reverse(e.added_ms)))
+            .map(|(a, _)| *a);
+        match victim {
+            Some(a) => {
+                self.book.remove(&a);
+                true
+            }
+            None => false,
         }
     }
 
@@ -1169,6 +1280,7 @@ impl Torrent {
             ext: None,
             pex_sent: HashSet::new(),
             pex_last_ms: None,
+            pex_recv_ms: None,
             meta_request: None,
             meta_rejected: false,
         };
@@ -1212,7 +1324,7 @@ impl Torrent {
         if let Some(l) = p.listen_addr
             && p.incoming
         {
-            self.learn_peer(l, seed);
+            self.learn_swarm(l, seed);
         }
         self.rechoke = true;
     }
@@ -1278,10 +1390,21 @@ impl Torrent {
             PeerEvent::ExtHandshake(h) => self.on_ext_handshake(key, h),
             PeerEvent::Metadata(m) => self.on_metadata_msg(key, m).await,
             PeerEvent::Pex(pex) => {
-                if !self.private {
+                // At most one ut_pex per minute per peer is taken (BEP 11),
+                // so one peer cannot flood the address book.
+                let fresh = self.peers.get_mut(&key).is_some_and(|p| {
+                    let ok = p
+                        .pex_recv_ms
+                        .is_none_or(|t| now.saturating_sub(t) >= PEX_RECV_MIN_MS);
+                    if ok {
+                        p.pex_recv_ms = Some(now);
+                    }
+                    ok
+                });
+                if !self.private && fresh {
                     for (i, a) in pex.added.into_iter().enumerate() {
                         let flags = pex.added_flags.get(i).copied().unwrap_or(0);
-                        self.learn_peer(a, flags & PEX_FLAG_SEED != 0);
+                        self.learn_swarm(a, flags & PEX_FLAG_SEED != 0);
                     }
                 }
             }
@@ -1421,10 +1544,15 @@ impl Torrent {
         }
         let now = self.now();
         let random = self.random();
-        let mem_full = self.shared.piece_mem.load(Ordering::Relaxed) >= limits::PIECE_BUFFER_MAX;
         let Some(r) = self.ready.as_mut() else {
             return;
         };
+        // Room for at least one more whole piece, or no new requests. A pick
+        // can open a few pieces at once, so the cap may be passed by at most
+        // one pipeline's worth.
+        let mem_full = self.shared.piece_mem.load(Ordering::Relaxed)
+            + r.meta.info.piece_length as usize
+            > limits::PIECE_BUFFER_MAX;
         let Some(p) = self.peers.get_mut(&key) else {
             return;
         };
@@ -1443,8 +1571,12 @@ impl Torrent {
             return;
         }
         p.inflight += blocks.len();
+        let pieces: HashSet<u32> = blocks.iter().map(|b| b.index).collect();
         if !send_cmd(p, PeerCmd::Request(blocks)) {
             let _ = p.tx.try_send(PeerCmd::Close);
+        }
+        for i in pieces {
+            self.open_buffer(i, now);
         }
     }
 
@@ -1473,20 +1605,14 @@ impl Torrent {
             self.fill(key);
             return;
         }
-        for (k, b) in got.cancel_at {
-            if let Some(p) = self.peers.get_mut(&k) {
-                p.inflight = p.inflight.saturating_sub(1);
-                let _ = p.tx.try_send(PeerCmd::Cancel(vec![b]));
+        self.send_cancels(got.cancel_at);
+        self.open_buffer(index, now);
+        if let Some(buf) = self.buffers.get_mut(&index) {
+            buf.touched_ms = now;
+            let start = begin as usize;
+            if let Some(dst) = buf.data.get_mut(start..start + data.len()) {
+                dst.copy_from_slice(&data);
             }
-        }
-        let size = r.storage.layout().piece_size(index) as usize;
-        let buf = self.buffers.entry(index).or_insert_with(|| {
-            self.shared.piece_mem.fetch_add(size, Ordering::Relaxed);
-            vec![0u8; size]
-        });
-        let start = begin as usize;
-        if let Some(dst) = buf.get_mut(start..start + data.len()) {
-            dst.copy_from_slice(&data);
         }
         self.contributors
             .entry(index)
@@ -1502,10 +1628,11 @@ impl Torrent {
         let Some(r) = self.ready.as_ref() else {
             return;
         };
-        let Some(data) = self.buffers.remove(&index) else {
+        let Some(expected) = r.meta.info.pieces.get(index as usize).copied() else {
             return;
         };
-        let Some(expected) = r.meta.info.pieces.get(index as usize).copied() else {
+        // The memory stays reserved until the hash job hands the buffer back.
+        let Some(data) = self.buffers.remove(&index).map(|b| b.data) else {
             return;
         };
         self.hashing.insert(index);
@@ -1928,21 +2055,9 @@ impl Torrent {
             .filter(|i| r.picker.priority(*i) == PiecePriority::Skip)
             .collect();
         for i in skipped {
-            if let Some(b) = self.buffers.remove(&i) {
-                self.shared.piece_mem.fetch_sub(b.len(), Ordering::Relaxed);
-            }
-            self.contributors.remove(&i);
+            self.drop_buffer(i);
         }
-        let mut per_peer: HashMap<PeerKey, Vec<BlockRef>> = HashMap::new();
-        for (k, b) in cancels {
-            per_peer.entry(k).or_default().push(b);
-        }
-        for (k, blocks) in per_peer {
-            if let Some(p) = self.peers.get_mut(&k) {
-                p.inflight = p.inflight.saturating_sub(blocks.len());
-                let _ = p.tx.try_send(PeerCmd::Cancel(blocks));
-            }
-        }
+        self.send_cancels(cancels);
         self.resume_dirty = true;
         let complete = self.is_complete();
         let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
@@ -1980,7 +2095,7 @@ impl Torrent {
             }
             Internal::DhtPeers(addrs) => {
                 for a in addrs {
-                    self.learn(a);
+                    self.learn_swarm(a, false);
                 }
                 self.connect_more();
             }
@@ -2006,8 +2121,8 @@ impl Torrent {
                 let interval =
                     u64::from(resp.interval_secs.max(resp.min_interval_secs.unwrap_or(0))) * 1000;
                 self.min_interval_ms = interval.clamp(ANNOUNCE_MIN_MS, ANNOUNCE_MAX_MS);
-                for a in resp.peers {
-                    self.learn(a);
+                for a in resp.peers.into_iter().take(PEERS_PER_SOURCE) {
+                    self.learn_swarm(a, false);
                 }
                 self.connect_more();
             }
@@ -2148,9 +2263,12 @@ impl Torrent {
         tokio::spawn(async move {
             let mut rx = dht.get_peers(ih).await;
             let mut batch = Vec::new();
+            let mut taken = 0usize;
             loop {
                 match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                    Ok(Some(_)) if taken >= PEERS_PER_SOURCE => {}
                     Ok(Some(a)) => {
+                        taken += 1;
                         batch.push(a);
                         if batch.len() >= 32 {
                             let _ = tx.send(Internal::DhtPeers(std::mem::take(&mut batch)));
@@ -2180,18 +2298,11 @@ impl Torrent {
             self.save_resume_if_due(now).await;
             return;
         }
-        // Request timeouts.
+        // Request timeouts, then buffers nobody fills any more.
         if let Some(r) = self.ready.as_mut() {
-            let mut per_peer: HashMap<PeerKey, Vec<BlockRef>> = HashMap::new();
-            for (k, b) in r.picker.timed_out(now) {
-                per_peer.entry(k).or_default().push(b);
-            }
-            for (k, blocks) in per_peer {
-                if let Some(p) = self.peers.get_mut(&k) {
-                    p.inflight = p.inflight.saturating_sub(blocks.len());
-                    let _ = p.tx.try_send(PeerCmd::Cancel(blocks));
-                }
-            }
+            let late = r.picker.timed_out(now);
+            self.send_cancels(late);
+            self.expire_buffers(now);
         }
         // Haves, batched.
         if !self.pending_haves.is_empty() {
@@ -2612,6 +2723,30 @@ fn apply_priorities(r: &mut Ready) -> Vec<(PeerKey, BlockRef)> {
     r.picker.set_priorities(&per_piece)
 }
 
+/// Whether an address from the swarm is worth a connection: no loopback,
+/// link local, multicast or broadcast address, unless `bind` (our own bind
+/// address) is on that kind of network too (tests run on loopback).
+fn swarm_addr_ok(addr: &SocketAddr, bind: Option<IpAddr>) -> bool {
+    fn link_local(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.segments().first().is_some_and(|s| s & 0xffc0 == 0xfe80),
+        }
+    }
+    let same_kind = |f: fn(&IpAddr) -> bool| bind.is_some_and(|b| f(&b));
+    let ip = addr.ip();
+    if ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+        return false;
+    }
+    if ip.is_loopback() {
+        return same_kind(IpAddr::is_loopback);
+    }
+    if link_local(&ip) {
+        return same_kind(link_local);
+    }
+    true
+}
+
 fn backoff(failures: u32) -> u64 {
     let base: u64 = 15_000;
     base.saturating_mul(1u64 << failures.min(6))
@@ -2662,5 +2797,39 @@ fn placeholder(ih: InfoHash) -> TorrentStatus {
         peers: Vec::new(),
         files: Vec::new(),
         trackers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_addresses_are_filtered() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let lo: Option<IpAddr> = Some("127.0.0.1".parse().unwrap());
+        assert!(swarm_addr_ok(&a("203.0.113.5:6881"), None));
+        assert!(
+            swarm_addr_ok(&a("192.168.1.9:6881"), None),
+            "LAN peers are fine"
+        );
+        assert!(!swarm_addr_ok(&a("127.0.0.1:6881"), None));
+        assert!(!swarm_addr_ok(&a("[::1]:6881"), None));
+        assert!(swarm_addr_ok(&a("127.0.0.1:6881"), lo));
+        assert!(!swarm_addr_ok(&a("169.254.3.4:6881"), None));
+        assert!(!swarm_addr_ok(&a("[fe80::1]:6881"), None));
+        assert!(swarm_addr_ok(
+            &a("169.254.3.4:6881"),
+            Some("169.254.9.9".parse().unwrap())
+        ));
+        assert!(!swarm_addr_ok(&a("224.0.0.1:6881"), None));
+        assert!(!swarm_addr_ok(&a("255.255.255.255:6881"), None));
+    }
+
+    #[test]
+    fn backoff_grows_and_is_capped() {
+        assert!(backoff(1) < backoff(2));
+        assert_eq!(backoff(40), backoff(6));
+        assert!(backoff(40) <= 30 * 60_000);
     }
 }
