@@ -197,14 +197,14 @@ No new crates are added for layers. The rings are modules, checked by one test.
 | Config | `config.json` in the config directory | JSON, written by `wp config set` (needs `serde_json`, see 4.6) |
 | Torrent copy | `torrents/<infohash>.torrent` in the data directory | Original bytes |
 | Resume data | `torrents/<infohash>.resume` | bencode, our own crate. Holds the verified bitfield, file sizes and times, and file priorities. |
-| Boundary bytes of skipped files | `torrents/<infohash>.parts` | A bencode index (piece index to offset and length) followed by raw bytes. Exists only while some file is skipped. |
+| Boundary bytes of skipped files | `.waypoint.parts` in the torrent's own download folder | Magic `WPPARTS1`, then records of piece index, length and the whole piece. Created only when a boundary piece touches a skipped file. |
 | DHT routing tables | `dht.dat` | bencode, IPv4 and IPv6 nodes |
 | IPC token | `ipc.token` | 32 random bytes, hex |
 | Log | `waypoint.log` | Plain text, size capped |
 
 Directories come from environment variables, with no extra crate: `%LOCALAPPDATA%\waypoint` on Windows, `$XDG_DATA_HOME/waypoint` or `~/.local/share/waypoint` on Linux, `~/Library/Application Support/waypoint` on macOS.
 
-The `.parts` file lives in the data directory, not the download directory, so a user who skips files sees only the files they asked for.
+The `.parts` file sits in the torrent's download folder as a hidden file, so it travels with the data and is removed by `wp remove --delete-data`. A torrent may not contain a file of that name.
 
 ## 4. Security and encryption
 
