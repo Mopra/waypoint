@@ -1,0 +1,5 @@
+target
+artifacts
+coverage
+# Corpus grown by local runs; fuzz/corpus holds only the committed seeds.
+work

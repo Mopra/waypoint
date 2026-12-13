@@ -1,0 +1,118 @@
+[package]
+name = "waypoint-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own empty workspace, so cargo never attaches this crate to the root
+# workspace. The fuzz crate is a dev tool and never ships in `wp`.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bencode = { path = "../crates/bencode" }
+waypoint-core = { path = "../crates/core" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bencode_decode"
+path = "fuzz_targets/bencode_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo_parse"
+path = "fuzz_targets/metainfo_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet_parse"
+path = "fuzz_targets/magnet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_decoder"
+path = "fuzz_targets/peer_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_handshake"
+path = "fuzz_targets/peer_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_ext"
+path = "fuzz_targets/peer_ext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mse_receiver"
+path = "fuzz_targets/mse_receiver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mse_initiator"
+path = "fuzz_targets/mse_initiator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_http"
+path = "fuzz_targets/tracker_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_udp"
+path = "fuzz_targets/tracker_udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht_krpc"
+path = "fuzz_targets/dht_krpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume_decode"
+path = "fuzz_targets/resume_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitise_path"
+path = "fuzz_targets/sanitise_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utp_packet"
+path = "fuzz_targets/utp_packet.rs"
+test = false
+doc = false
+bench = false
