@@ -78,7 +78,7 @@ pub fn run(snapshot: &Snapshot, q: Query) -> Result<QueryReply, AppError> {
         Query::Files(id) => QueryReply::Files(one(&id)?.files.clone()),
         Query::Trackers(id) => QueryReply::Trackers(one(&id)?.trackers.clone()),
         Query::Stats => QueryReply::Stats(snapshot.stats.clone()),
-        Query::GetConfig => QueryReply::Config(Box::new(snapshot.settings.clone())),
+        Query::GetConfig => QueryReply::Config(Box::new(snapshot.settings.redacted())),
         Query::Inspect(TorrentSource::Magnet(uri)) => inspect(&parse_magnet(&uri)?),
         Query::Inspect(TorrentSource::File(_)) => {
             return Err(AppError::Invalid(
@@ -185,6 +185,12 @@ mod tests {
             run(&s, Query::GetConfig),
             Ok(QueryReply::Config(_))
         ));
+        let mut secret = snapshot();
+        secret.settings.proxy = Some("socks5://u:pw123@h:1".into());
+        let QueryReply::Config(c) = run(&secret, Query::GetConfig).unwrap() else {
+            panic!()
+        };
+        assert_eq!(c.proxy.as_deref(), Some("socks5://u:***@h:1"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::id::InfoHash;
 use crate::limits::DISPLAY_TEXT_MAX;
 use crate::magnet::Magnet;
 use crate::metainfo::Metainfo;
+use crate::net::socks5::ProxyConfig;
 pub use crate::storage::FilePriority;
 
 // Untrusted text
@@ -533,6 +534,23 @@ pub enum Privacy {
     Strict,
 }
 
+/// Which peer transports to use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// Try uTP first, then TCP.
+    #[default]
+    Both,
+    /// TCP only.
+    Tcp,
+}
+
+/// Shows a proxy URL without its password: `socks5://user:***@host:port`.
+/// A value that does not parse is shown as `invalid`, never as given.
+pub fn redact_proxy(url: &str) -> String {
+    ProxyConfig::parse(url).map_or_else(|_| "invalid".into(), |p| p.to_string())
+}
+
 /// Largest rate limit accepted, in KiB/s (about 10 GiB/s). 0 is unlimited.
 pub const RATE_LIMIT_KIB_MAX: u32 = 10 * 1024 * 1024;
 /// Most DHT bootstrap entries.
@@ -566,6 +584,11 @@ pub struct Settings {
     pub bind_address: Option<IpAddr>,
     /// DHT bootstrap nodes, `host:port`.
     pub dht_bootstrap: Vec<String>,
+    /// SOCKS5 proxy for outbound connections, `socks5://user:pass@host:port`.
+    /// Holds the password: replies show it through [`redact_proxy`] only.
+    pub proxy: Option<String>,
+    /// Peer transports.
+    pub transport: Transport,
 }
 
 impl Default for Settings {
@@ -587,6 +610,8 @@ impl Default for Settings {
                 "dht.transmissionbt.com:6881".into(),
                 "router.utorrent.com:6881".into(),
             ],
+            proxy: None,
+            transport: Transport::Both,
         }
     }
 }
@@ -605,6 +630,8 @@ pub const SETTING_KEYS: &[&str] = &[
     "mcp_allow_delete_data",
     "bind_address",
     "dht_bootstrap",
+    "proxy",
+    "transport",
 ];
 
 impl Settings {
@@ -638,6 +665,11 @@ impl Settings {
             "mcp_allow_delete_data" => on_off(self.mcp_allow_delete_data),
             "bind_address" => opt(self.bind_address.map(|a| a.to_string())),
             "dht_bootstrap" => self.dht_bootstrap.join(","),
+            "proxy" => opt(self.proxy.as_deref().map(redact_proxy)),
+            "transport" => match self.transport {
+                Transport::Both => "both".into(),
+                Transport::Tcp => "tcp".into(),
+            },
             _ => return None,
         })
     }
@@ -657,6 +689,16 @@ impl Settings {
             SettingChange::McpAllowDeleteData(b) => self.mcp_allow_delete_data = *b,
             SettingChange::BindAddress(a) => self.bind_address = *a,
             SettingChange::DhtBootstrap(v) => self.dht_bootstrap = v.clone(),
+            SettingChange::Proxy(p) => self.proxy = p.clone(),
+            SettingChange::Transport(t) => self.transport = *t,
+        }
+    }
+
+    /// A copy safe to show: the proxy password is replaced by `***`.
+    pub fn redacted(&self) -> Self {
+        Self {
+            proxy: self.proxy.as_deref().map(redact_proxy),
+            ..self.clone()
         }
     }
 }
@@ -702,6 +744,10 @@ pub enum SettingChange {
     BindAddress(Option<IpAddr>),
     /// DHT bootstrap list.
     DhtBootstrap(Vec<String>),
+    /// SOCKS5 proxy URL (validated), or none.
+    Proxy(Option<String>),
+    /// Peer transports.
+    Transport(Transport),
 }
 
 impl SettingChange {
@@ -771,6 +817,19 @@ impl SettingChange {
                 }
                 Self::DhtBootstrap(list)
             }
+            "proxy" if none => Self::Proxy(None),
+            "proxy" => {
+                // The error names the problem, never the value: it may hold a password.
+                ProxyConfig::parse(value).map_err(|e| {
+                    format!("proxy: expected socks5://[user[:password]@]host[:port] ({e})")
+                })?;
+                Self::Proxy(Some(value.to_owned()))
+            }
+            "transport" => Self::Transport(match value {
+                "both" => Transport::Both,
+                "tcp" => Transport::Tcp,
+                _ => return Err(bad("both or tcp")),
+            }),
             _ => return Err(bad("a known key")),
         })
     }
@@ -790,12 +849,14 @@ impl SettingChange {
             Self::McpAllowDeleteData(_) => "mcp_allow_delete_data",
             Self::BindAddress(_) => "bind_address",
             Self::DhtBootstrap(_) => "dht_bootstrap",
+            Self::Proxy(_) => "proxy",
+            Self::Transport(_) => "transport",
         }
     }
 
     /// Settings only a person may change (`wp config set`), never MCP:
-    /// download root, encryption, privacy, bind address, and the MCP delete
-    /// gate itself.
+    /// download root, encryption, privacy, bind address, proxy, transport,
+    /// and the MCP delete gate itself.
     pub fn is_security_sensitive(&self) -> bool {
         matches!(
             self,
@@ -804,6 +865,8 @@ impl SettingChange {
                 | Self::Privacy(_)
                 | Self::BindAddress(_)
                 | Self::McpAllowDeleteData(_)
+                | Self::Proxy(_)
+                | Self::Transport(_)
         )
     }
 }
@@ -1017,6 +1080,36 @@ mod tests {
     }
 
     #[test]
+    fn proxy_and_transport() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("proxy").as_deref(), Some("none"));
+        assert_eq!(s.get("transport").as_deref(), Some("both"));
+        let c = SettingChange::parse("proxy", "socks5://alice:s3cret@127.0.0.1:9050").unwrap();
+        s.apply(&c);
+        let shown = s.get("proxy").unwrap();
+        assert!(
+            shown.contains("alice") && !shown.contains("s3cret"),
+            "{shown}"
+        );
+        let json = serde_json::to_string(&s.redacted()).unwrap();
+        assert!(!json.contains("s3cret"), "{json}");
+        assert_eq!(
+            s.proxy.as_deref(),
+            Some("socks5://alice:s3cret@127.0.0.1:9050")
+        );
+        let err = SettingChange::parse("proxy", "http://bob:hunter2@x:1").unwrap_err();
+        assert!(!err.contains("hunter2"), "{err}");
+        s.apply(&SettingChange::parse("proxy", "none").unwrap());
+        assert_eq!(s.proxy, None);
+        s.apply(&SettingChange::parse("transport", "tcp").unwrap());
+        assert_eq!(s.transport, Transport::Tcp);
+        assert!(SettingChange::parse("transport", "utp").is_err());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"transport\":\"tcp\""), "{json}");
+        assert_eq!(redact_proxy("junk"), "invalid");
+    }
+
+    #[test]
     fn security_keys() {
         let sensitive: Vec<_> = SETTING_KEYS
             .iter()
@@ -1027,7 +1120,8 @@ mod tests {
                     "privacy" => "standard",
                     "bind_address" => "none",
                     "dht_bootstrap" => "a:1",
-                    "seed_ratio" => "none",
+                    "seed_ratio" | "proxy" => "none",
+                    "transport" => "tcp",
                     "listen_port" | "down_limit_kib" | "up_limit_kib" => "1",
                     _ => "true",
                 };
@@ -1042,7 +1136,9 @@ mod tests {
                 "encryption",
                 "privacy",
                 "mcp_allow_delete_data",
-                "bind_address"
+                "bind_address",
+                "proxy",
+                "transport"
             ]
         );
     }
