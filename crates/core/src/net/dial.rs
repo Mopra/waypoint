@@ -5,6 +5,10 @@
 //! the bind fails, nothing connects: there is no fallback to another interface.
 //! DNS uses the system resolver and is not bound (PLAN 4.4).
 //!
+//! On Linux a bind device (`SO_BINDTODEVICE`, for example a VPN's `tun0`) can
+//! pin every socket to one interface, also with no fallback. Elsewhere a
+//! configured device makes every socket fail, rather than silently ignoring it.
+//!
 //! With a SOCKS5 proxy set, every TCP connection goes through it, hostnames are
 //! sent to the proxy unresolved (no DNS leak), local DNS for anything but the
 //! proxy itself is refused, and UDP is refused: there is no silent direct
@@ -28,6 +32,8 @@ pub struct NetConfig {
     pub connect_timeout: Duration,
     /// SOCKS5 proxy for all outbound TCP. While set, UDP and local DNS are refused.
     pub proxy: Option<ProxyConfig>,
+    /// Network interface every socket is bound to (Linux only), for example `tun0`.
+    pub bind_device: Option<String>,
 }
 
 impl Default for NetConfig {
@@ -36,8 +42,73 @@ impl Default for NetConfig {
             bind_address: None,
             connect_timeout: limits::CONNECT_TIMEOUT,
             proxy: None,
+            bind_device: None,
         }
     }
+}
+
+/// Why a bind device cannot be used on this OS.
+pub const BIND_DEVICE_UNSUPPORTED: &str = "bind_device is only supported on Linux";
+
+#[cfg(target_os = "linux")]
+fn device_error(name: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("binding to network device {name}: {e}"))
+}
+
+/// Binds a TCP socket to `cfg.bind_device`, if set (Linux only; an error
+/// elsewhere, so nothing connects around the device).
+pub fn device_tcp(socket: &TcpSocket, cfg: &NetConfig) -> io::Result<()> {
+    let Some(name) = cfg.bind_device.as_deref() else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        socket
+            .bind_device(Some(name.as_bytes()))
+            .map_err(|e| device_error(name, e))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, name);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            BIND_DEVICE_UNSUPPORTED,
+        ))
+    }
+}
+
+/// Binds a UDP socket to `cfg.bind_device`, if set (Linux only; an error
+/// elsewhere).
+pub fn device_udp(socket: &UdpSocket, cfg: &NetConfig) -> io::Result<()> {
+    let Some(name) = cfg.bind_device.as_deref() else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        socket
+            .bind_device(Some(name.as_bytes()))
+            .map_err(|e| device_error(name, e))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, name);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            BIND_DEVICE_UNSUPPORTED,
+        ))
+    }
+}
+
+/// A listening TCP socket on `addr`, bound to the bind device when set.
+pub fn tcp_listener(addr: SocketAddr, cfg: &NetConfig) -> io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    device_tcp(&socket, cfg)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 impl NetConfig {
@@ -85,6 +156,7 @@ async fn tcp_direct(addr: SocketAddr, cfg: &NetConfig) -> io::Result<TcpStream> 
     } else {
         TcpSocket::new_v6()?
     };
+    device_tcp(&socket, cfg)?;
     if let Some(ip) = cfg.bind_address {
         socket.bind(SocketAddr::new(ip, 0))?;
     }
@@ -195,7 +267,9 @@ pub async fn udp(cfg: &NetConfig, port: u16) -> io::Result<UdpSocket> {
     let ip = cfg
         .bind_address
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    UdpSocket::bind(SocketAddr::new(ip, port)).await
+    let socket = UdpSocket::bind(SocketAddr::new(ip, port)).await?;
+    device_udp(&socket, cfg)?;
+    Ok(socket)
 }
 
 /// Binds a UDP socket of the given family. With a bind address set, the family
@@ -219,13 +293,59 @@ pub async fn udp_family(cfg: &NetConfig, port: u16, ipv6: bool) -> io::Result<Ud
         None if ipv6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     };
-    UdpSocket::bind(SocketAddr::new(ip, port)).await
+    let socket = UdpSocket::bind(SocketAddr::new(ip, port)).await?;
+    device_udp(&socket, cfg)?;
+    Ok(socket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn net_config_carries_the_bind_device() {
+        assert_eq!(NetConfig::default().bind_device, None);
+        let cfg = NetConfig {
+            bind_device: Some("tun0".into()),
+            ..NetConfig::default()
+        };
+        assert_eq!(cfg.clone().bind_device.as_deref(), Some("tun0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bind_device_lo_works_and_a_missing_device_fails() {
+        let lo = NetConfig {
+            bind_device: Some("lo".into()),
+            ..NetConfig::default()
+        };
+        let listener = tcp_listener("127.0.0.1:0".parse().unwrap(), &lo).unwrap();
+        let addr = listener.local_addr().unwrap();
+        tcp(addr, &lo).await.unwrap();
+        udp(&lo, 0).await.unwrap();
+        let missing = NetConfig {
+            bind_device: Some("wp-no-such0".into()),
+            ..NetConfig::default()
+        };
+        let err = tcp(addr, &missing).await.unwrap_err();
+        assert!(err.to_string().contains("wp-no-such0"), "{err}");
+        assert!(udp(&missing, 0).await.is_err());
+        assert!(tcp_listener("127.0.0.1:0".parse().unwrap(), &missing).is_err());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn bind_device_is_refused_off_linux() {
+        let cfg = NetConfig {
+            bind_device: Some("lo".into()),
+            ..NetConfig::default()
+        };
+        let err = udp(&cfg, 0).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let err = tcp("127.0.0.1:9".parse().unwrap(), &cfg).await.unwrap_err();
+        assert!(err.to_string().contains("only supported on Linux"), "{err}");
+    }
 
     #[tokio::test]
     async fn connects_with_nodelay_and_bind() {

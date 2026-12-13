@@ -325,6 +325,9 @@ pub(crate) struct Shared {
     dht: RwLock<Option<DhtHandle>>,
     registry: RwLock<HashMap<InfoHash, mpsc::Sender<TorrentCmd>>>,
     failures: Mutex<BTreeMap<&'static str, u64>>,
+    /// Why the network cannot be used at all (a bind address or device that
+    /// could not be bound at start), shown with every torrent.
+    pub(crate) net_error: Option<String>,
 }
 
 impl Shared {
@@ -482,6 +485,7 @@ impl Shared {
             bootstrap: s.dht_bootstrap.clone(),
             state: resume::load_dht(&self.data_dir).await,
             ipv6: true,
+            bind_device: self.net.bind_device.clone(),
             ..DhtConfig::default()
         };
         match DhtHandle::start(cfg).await {
@@ -573,6 +577,7 @@ impl Session {
         };
         let net = NetConfig {
             bind_address: s.bind_address,
+            bind_device: s.bind_device.clone(),
             proxy,
             ..NetConfig::default()
         };
@@ -585,12 +590,23 @@ impl Session {
         let mut listener = None;
         let mut utp = None;
         let mut listen_port = 0;
+        let mut net_error = None;
         if net.proxy.is_none() {
-            let want_utp = true;
-            let (tcp, u) = listener::bind(&net, s.listen_port, want_utp).await?;
-            listen_port = tcp.local_addr()?.port();
-            utp = u;
-            listener = Some(tcp);
+            match listener::bind(&net, s.listen_port, true).await {
+                Ok((tcp, u)) => {
+                    listen_port = tcp.local_addr()?.port();
+                    utp = u;
+                    listener = Some(tcp);
+                }
+                // A bind address or device that cannot be used: start anyway,
+                // so the user can fix the setting, but nothing connects and
+                // every torrent says why.
+                Err(e) if net.bind_address.is_some() || net.bind_device.is_some() => {
+                    eprintln!("waypoint: error: not listening: {e}");
+                    net_error = Some(format!("network unusable: {e}"));
+                }
+                Err(e) => return Err(e),
+            }
         }
         let mut rand = [0u8; 16];
         getrandom::fill(&mut rand).map_err(|e| io::Error::other(e.to_string()))?;
@@ -622,6 +638,7 @@ impl Session {
             dht: RwLock::new(None),
             registry: RwLock::new(HashMap::new()),
             failures: Mutex::new(BTreeMap::new()),
+            net_error,
         });
         if let Some(tcp) = listener {
             // A uTP only engine takes no TCP at all, in either direction. The

@@ -610,6 +610,9 @@ pub struct Settings {
     pub mcp_allow_delete_data: bool,
     /// Local address for every outbound and listening socket.
     pub bind_address: Option<IpAddr>,
+    /// Network interface every socket is bound to, for example a VPN's
+    /// `tun0` (Linux only). No fallback when it is missing.
+    pub bind_device: Option<String>,
     /// DHT bootstrap nodes, `host:port`.
     pub dht_bootstrap: Vec<String>,
     /// SOCKS5 proxy for outbound connections, `socks5://user:pass@host:port`.
@@ -633,6 +636,7 @@ impl Default for Settings {
             auto_start: true,
             mcp_allow_delete_data: false,
             bind_address: None,
+            bind_device: None,
             dht_bootstrap: vec![
                 "router.bittorrent.com:6881".into(),
                 "dht.transmissionbt.com:6881".into(),
@@ -657,6 +661,7 @@ pub const SETTING_KEYS: &[&str] = &[
     "auto_start",
     "mcp_allow_delete_data",
     "bind_address",
+    "bind_device",
     "dht_bootstrap",
     "proxy",
     "transport",
@@ -692,6 +697,7 @@ impl Settings {
             "auto_start" => on_off(self.auto_start),
             "mcp_allow_delete_data" => on_off(self.mcp_allow_delete_data),
             "bind_address" => opt(self.bind_address.map(|a| a.to_string())),
+            "bind_device" => opt(self.bind_device.clone()),
             "dht_bootstrap" => self.dht_bootstrap.join(","),
             "proxy" => opt(self.proxy.as_deref().map(redact_proxy)),
             "transport" => match self.transport {
@@ -716,6 +722,7 @@ impl Settings {
             SettingChange::AutoStart(b) => self.auto_start = *b,
             SettingChange::McpAllowDeleteData(b) => self.mcp_allow_delete_data = *b,
             SettingChange::BindAddress(a) => self.bind_address = *a,
+            SettingChange::BindDevice(d) => self.bind_device = d.clone(),
             SettingChange::DhtBootstrap(v) => self.dht_bootstrap = v.clone(),
             SettingChange::Proxy(p) => self.proxy = p.clone(),
             SettingChange::Transport(t) => self.transport = *t,
@@ -770,6 +777,8 @@ pub enum SettingChange {
     McpAllowDeleteData(bool),
     /// Bind address.
     BindAddress(Option<IpAddr>),
+    /// Bind device (Linux only).
+    BindDevice(Option<String>),
     /// DHT bootstrap list.
     DhtBootstrap(Vec<String>),
     /// SOCKS5 proxy URL (validated), or none.
@@ -829,6 +838,17 @@ impl SettingChange {
             "mcp_allow_delete_data" => {
                 Self::McpAllowDeleteData(parse_bool(value).ok_or_else(|| bad("true or false"))?)
             }
+            "bind_device" if none => Self::BindDevice(None),
+            "bind_device" => {
+                if !cfg!(target_os = "linux") {
+                    return Err("bind_device: only supported on Linux; use bind_address                                 with the VPN interface's address instead"
+                        .into());
+                }
+                if !is_device_name(value) {
+                    return Err(bad("a network interface name such as tun0, or none"));
+                }
+                Self::BindDevice(Some(value.to_owned()))
+            }
             "bind_address" if none => Self::BindAddress(None),
             "bind_address" => Self::BindAddress(Some(
                 value.parse().map_err(|_| bad("an IP address, or none"))?,
@@ -876,6 +896,7 @@ impl SettingChange {
             Self::AutoStart(_) => "auto_start",
             Self::McpAllowDeleteData(_) => "mcp_allow_delete_data",
             Self::BindAddress(_) => "bind_address",
+            Self::BindDevice(_) => "bind_device",
             Self::DhtBootstrap(_) => "dht_bootstrap",
             Self::Proxy(_) => "proxy",
             Self::Transport(_) => "transport",
@@ -892,6 +913,7 @@ impl SettingChange {
                 | Self::Encryption(_)
                 | Self::Privacy(_)
                 | Self::BindAddress(_)
+                | Self::BindDevice(_)
                 | Self::McpAllowDeleteData(_)
                 | Self::Proxy(_)
                 | Self::Transport(_)
@@ -919,6 +941,16 @@ pub fn is_absolute_anywhere(p: &str) -> bool {
     let drive =
         matches!(b, [l, b':', s, ..] if l.is_ascii_alphabetic() && (*s == b'\\' || *s == b'/'));
     p.starts_with('/') || p.starts_with('\\') || drive
+}
+
+/// A Linux interface name: 1 to 15 bytes, no `/`, whitespace or control.
+fn is_device_name(s: &str) -> bool {
+    (1..=15).contains(&s.len())
+        && s != "."
+        && s != ".."
+        && !s
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
 }
 
 fn is_host_port(s: &str) -> bool {
@@ -1147,7 +1179,7 @@ mod tests {
                     "download_root" => "/x",
                     "encryption" => "prefer",
                     "privacy" => "standard",
-                    "bind_address" => "none",
+                    "bind_address" | "bind_device" => "none",
                     "dht_bootstrap" => "a:1",
                     "seed_ratio" | "proxy" => "none",
                     "transport" => "tcp",
@@ -1166,9 +1198,31 @@ mod tests {
                 "privacy",
                 "mcp_allow_delete_data",
                 "bind_address",
+                "bind_device",
                 "proxy",
                 "transport"
             ]
         );
+    }
+
+    #[test]
+    fn bind_device_is_linux_only() {
+        assert_eq!(
+            SettingChange::parse("bind_device", "none").unwrap(),
+            SettingChange::BindDevice(None)
+        );
+        let tun = SettingChange::parse("bind_device", "tun0");
+        if cfg!(target_os = "linux") {
+            let mut s = Settings::default();
+            s.apply(&tun.unwrap());
+            assert_eq!(s.get("bind_device").as_deref(), Some("tun0"));
+            for bad in ["a/b", "has space", "much-too-long-name", ".."] {
+                assert!(SettingChange::parse("bind_device", bad).is_err(), "{bad}");
+            }
+        } else {
+            let err = tun.unwrap_err();
+            assert!(err.contains("only supported on Linux"), "{err}");
+        }
+        assert_eq!(Settings::default().bind_device, None);
     }
 }

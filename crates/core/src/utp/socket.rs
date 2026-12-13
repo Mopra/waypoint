@@ -133,6 +133,13 @@ impl UtpSocket {
     /// it: a late driver inflates the delay LEDBAT measures and lets the UDP
     /// receive buffer overflow, which both shrink the window.
     pub async fn bind(addr: SocketAddr) -> io::Result<UtpSocket> {
+        Self::bind_on(addr, None).await
+    }
+
+    /// [`UtpSocket::bind`], with the UDP socket bound to a network device
+    /// (Linux only, see `NetConfig::bind_device`). Fails when the device
+    /// cannot be bound.
+    pub async fn bind_on(addr: SocketAddr, device: Option<String>) -> io::Result<UtpSocket> {
         let std_socket = std::net::UdpSocket::bind(addr)?;
         std_socket.set_nonblocking(true)?;
         let local = std_socket.local_addr()?;
@@ -151,7 +158,13 @@ impl UtpSocket {
                     }
                 };
                 rt.block_on(async move {
-                    let socket = match UdpSocket::from_std(std_socket) {
+                    let net = crate::net::dial::NetConfig {
+                        bind_device: device,
+                        ..Default::default()
+                    };
+                    let bound = UdpSocket::from_std(std_socket)
+                        .and_then(|s| crate::net::dial::device_udp(&s, &net).map(|()| s));
+                    let socket = match bound {
                         Ok(s) => Arc::new(s),
                         Err(e) => {
                             let _ = tx.send(Err(e));

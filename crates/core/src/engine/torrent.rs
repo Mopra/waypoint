@@ -2742,6 +2742,9 @@ impl Torrent {
         let (strict, proxy) = self.shared.privacy_flags();
         let all: Vec<&String> = self.tiers.iter().flatten().collect();
         let mut reasons = Vec::new();
+        if let Some(e) = &self.shared.net_error {
+            reasons.push(e.clone());
+        }
         if strict {
             let skipped = all
                 .iter()

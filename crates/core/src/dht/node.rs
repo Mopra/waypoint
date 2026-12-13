@@ -83,6 +83,9 @@ pub struct DhtConfig {
     pub ipv6: bool,
     /// Local IPv6 address for the IPv6 DHT. Implies IPv6.
     pub bind6: Option<Ipv6Addr>,
+    /// Network interface both sockets are bound to (Linux only), as in
+    /// `NetConfig::bind_device`. No fallback when it cannot be bound.
+    pub bind_device: Option<String>,
 }
 
 /// Handle to the running DHT node. Cheap to clone; the node stops when
@@ -124,12 +127,13 @@ impl DhtHandle {
             Some(IpAddr::V4(ip)) => (Some(ip), cfg.bind6.map(Some)),
             Some(IpAddr::V6(ip)) => (None, Some(Some(ip))),
         };
+        let dev = cfg.bind_device.as_deref();
         let sock4 = match bind4 {
-            Some(ip) => Some(bind(IpAddr::V4(ip), cfg.port).await?),
+            Some(ip) => Some(bind(IpAddr::V4(ip), cfg.port, dev).await?),
             None => None,
         };
         let sock6 = match bind6 {
-            Some(ip) => match bind_v6(ip, cfg.port).await {
+            Some(ip) => match bind_v6(ip, cfg.port, dev).await {
                 Ok(s) => Some(s),
                 Err(e) if sock4.is_some() => {
                     eprintln!("waypoint: DHT runs IPv4 only, the IPv6 socket failed: {e}");
@@ -284,9 +288,10 @@ impl DhtHandle {
     }
 }
 
-async fn bind(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
+async fn bind(ip: IpAddr, port: u16, device: Option<&str>) -> io::Result<UdpSocket> {
     let net = NetConfig {
         bind_address: Some(ip),
+        bind_device: device.map(str::to_owned),
         ..NetConfig::default()
     };
     dial::udp(&net, port).await
@@ -297,13 +302,13 @@ async fn bind(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
 /// the IPv4 socket on a fixed port, so it falls back to our global IPv6
 /// address, which BEP 32 recommends anyway. tokio cannot set `IPV6_V6ONLY`
 /// without another crate.
-async fn bind_v6(ip: Option<Ipv6Addr>, port: u16) -> io::Result<UdpSocket> {
+async fn bind_v6(ip: Option<Ipv6Addr>, port: u16, device: Option<&str>) -> io::Result<UdpSocket> {
     if let Some(ip) = ip {
-        return bind(IpAddr::V6(ip), port).await;
+        return bind(IpAddr::V6(ip), port, device).await;
     }
-    match bind(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).await {
-        Err(e) if e.kind() == io::ErrorKind::AddrInUse => match global_v6().await {
-            Some(ip) => bind(IpAddr::V6(ip), port).await,
+    match bind(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port, device).await {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => match global_v6(device).await {
+            Some(ip) => bind(IpAddr::V6(ip), port, device).await,
             None => Err(e),
         },
         r => r,
@@ -311,8 +316,10 @@ async fn bind_v6(ip: Option<Ipv6Addr>, port: u16) -> io::Result<UdpSocket> {
 }
 
 /// Our global IPv6 source address, if the host has a route to the internet.
-async fn global_v6() -> Option<Ipv6Addr> {
-    let probe = bind(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).await.ok()?;
+async fn global_v6(device: Option<&str>) -> Option<Ipv6Addr> {
+    let probe = bind(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, device)
+        .await
+        .ok()?;
     probe.connect(ROUTE_PROBE6).await.ok()?;
     match probe.local_addr().ok()?.ip() {
         IpAddr::V6(ip)

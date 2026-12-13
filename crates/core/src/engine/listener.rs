@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, watch};
 
 use super::Shared;
 use super::torrent::TorrentCmd;
-use crate::net::dial::NetConfig;
+use crate::net::dial::{self, NetConfig};
 use crate::peer::conn::{self, BoxStream, Ours, Transport};
 use crate::utp::socket::UtpSocket;
 
@@ -36,15 +36,18 @@ pub(crate) async fn bind(
     let mut last = None;
     for attempt in 0..PORT_TRIES {
         let try_port = if attempt == 0 { port } else { 0 };
-        let tcp = match TcpListener::bind(SocketAddr::new(ip, try_port)).await {
+        let tcp = match dial::tcp_listener(SocketAddr::new(ip, try_port), net) {
             Ok(l) => l,
             Err(e) => {
-                if net.bind_address.is_some() && try_port == 0 {
-                    // A bind address that cannot be bound: no fallback.
+                let busy = e.kind() == io::ErrorKind::AddrInUse;
+                if !busy && (net.bind_address.is_some() || net.bind_device.is_some()) {
+                    // A bind address or device that cannot be bound: no fallback.
                     return Err(e);
                 }
                 if attempt == 0 {
-                    eprintln!("waypoint: listen port {port} is busy ({e}), using a free port");
+                    eprintln!(
+                        "waypoint: warning: listen port {port} is busy ({e}), listening on a free port instead"
+                    );
                 }
                 last = Some(e);
                 continue;
@@ -54,7 +57,7 @@ pub(crate) async fn bind(
             return Ok((tcp, None));
         }
         let actual = tcp.local_addr()?.port();
-        match UtpSocket::bind(SocketAddr::new(ip, actual)).await {
+        match UtpSocket::bind_on(SocketAddr::new(ip, actual), net.bind_device.clone()).await {
             Ok(u) => return Ok((tcp, Some(u))),
             Err(e) => last = Some(e),
         }

@@ -931,3 +931,25 @@ async fn two_torrents_never_share_files() {
     assert_eq!(state(&b.e.snapshot(), two), Some(TorrentState::Downloading));
     shutdown(b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unusable_bind_device_says_why_and_connects_nothing() {
+    // A missing device on Linux, unsupported elsewhere: either way the engine
+    // starts, listens on nothing, and every torrent says why.
+    let b = node_with(
+        "nodevice",
+        |s| s.bind_device = Some("wp-no-such0".into()),
+        OutTransport::Tcp,
+    )
+    .await;
+    assert_eq!(b.e.snapshot().stats.listen_port, 0);
+    let built = multi("nodevice", 29, &[40_000], 16 * 1024);
+    let id = add(&b, &built, false).await;
+    let reason = b.view(id).detail.no_peers_reason.unwrap_or_default();
+    assert!(reason.contains("network unusable"), "{reason}");
+    assert!(
+        reason.contains("wp-no-such0") || reason.contains("only supported on Linux"),
+        "{reason}"
+    );
+    shutdown(b).await;
+}
