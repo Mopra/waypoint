@@ -8,7 +8,7 @@ waypoint is a small, fast BitTorrent client written in pure Rust. It runs in the
 - HTTP, HTTPS and UDP trackers. HTTPS trackers are tried first within a tier.
 - DHT over IPv4 and IPv6, peer exchange and metadata download for magnet links.
 - TCP and uTP peer connections.
-- Peer encryption (MSE/PE), set to `prefer` or `require`.
+- Peer encryption (MSE/PE), required by default (`require`), with `prefer` as an option.
 - Strict privacy mode: no plaintext trackers and no DHT.
 - SOCKS5 proxy and binding to one local address (for a VPN interface).
 - Per file selection and priority (`skip`, `normal`, `high`).
@@ -211,7 +211,7 @@ Show settings with `wp config get` (all) or `wp config get <key>` (one). Change 
 | --- | --- | --- |
 | `download_root` | see [Where files live](#where-files-live) | Absolute folder every torrent is stored under. New torrents use a new value. |
 | `listen_port` | `6881` | Port for incoming peers (TCP and uTP) and the DHT. `0` picks a free port. |
-| `encryption` | `prefer` | Peer encryption. `prefer` tries MSE first and falls back to plaintext. `require` refuses plaintext peers. |
+| `encryption` | `require` | Peer encryption. `require` refuses plaintext peers. `prefer` tries MSE first and falls back to plaintext. |
 | `privacy` | `standard` | `strict` uses HTTPS trackers only, turns DHT off and forces `encryption` to `require`. |
 | `dht` | `true` | DHT on or off. Always off in strict mode, behind a proxy, and for private torrents. |
 | `down_limit_kib` | `0` | Download limit in KiB/s. `0` is unlimited. Same as `wp limit --down`. |
@@ -238,7 +238,7 @@ What peer encryption (MSE/PE) does:
 - It is obfuscation, not real security. It uses RC4 and a 768-bit Diffie Hellman key exchange, both weak by today's standards. Peers are not authenticated, and anyone who knows a torrent's info hash can sit in the middle.
 - It does not hide your IP address or the fact that you use BitTorrent.
 
-The default is `prefer`, which still connects to peers that do not encrypt. Set `wp config set encryption require` to refuse them, or use strict mode.
+The default is `require`, which refuses peers that do not encrypt. This loses a few peers. `wp config set encryption prefer` accepts them as well.
 
 UDP trackers, HTTP trackers and the DHT are always plaintext. Strict mode (`wp config set privacy strict`) turns them off. The cost is fewer peers, and torrents or magnet links without an HTTPS tracker may find no peers at all. `wp status <id>` says when strict mode is the reason.
 
