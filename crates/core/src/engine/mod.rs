@@ -1,9 +1,10 @@
-//! Edge: the session task. Owns all torrent state and publishes snapshots.
+//! Edge: the session task. Owns all torrent tasks and publishes snapshots.
 //!
 //! # Public API (the contract `app`, the daemon and tests build on)
 //!
 //! - [`Engine::start`] spawns the session task on the current tokio runtime and
-//!   returns an [`EngineHandle`].
+//!   returns an [`EngineHandle`]. [`Engine::start_with`] takes extra
+//!   [`EngineOptions`] (tests and benchmarks).
 //! - [`EngineHandle`] is cheap to clone. [`EngineHandle::snapshot`] returns the
 //!   latest immutable [`Snapshot`] (a `tokio::sync::watch` channel); queries read
 //!   only that. [`EngineHandle::send`] sends one [`EngineCommand`] over a bounded
@@ -17,33 +18,64 @@
 //!   sent. The engine trusts its input, except that it refuses duplicates and
 //!   unknown ids.
 //!
-//! The session below is an in memory stub: it lists added torrents, flips
-//! pause and resume, removes, and applies settings (saving `config.json` when
-//! `EngineConfig::config_file` is set). It moves no data. The download engine
-//! replaces the internals of `Session` and keeps everything public here.
+//! # Inside
+//!
+//! One session task (this file), one task per torrent (`torrent.rs`), one per
+//! peer connection (`peer::conn`), a TCP and a uTP accept loop
+//! (`listener.rs`), and one DHT node. The session holds settings and the
+//! session wide parts in [`Shared`]; torrents publish a plain status, and
+//! [`build_snapshot`] turns all of them into the one [`Snapshot`].
+//!
+//! Settings applied live: rate limits, encryption (new connections), privacy
+//! and seed ratio, DHT on or off. Applied at the next start: listen port, bind
+//! address, proxy, transport, download root (new torrents use the new root).
 
+mod connect;
 pub mod listener;
 pub mod resume;
 pub mod torrent;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::app::model::{
-    FileInfo, LoadedSource, SessionStats, SettingChange, Settings, Snapshot, SwarmText,
-    TorrentDetail, TorrentId, TorrentState, TorrentSummary, TorrentView, TrackerInfo, join_path,
+    Encryption, FileInfo, LoadedSource, PeerFlags, PeerInfo, Privacy, SessionStats,
+    SettingChange, Settings, Snapshot, SwarmText, TorrentDetail, TorrentId, TorrentState,
+    TorrentSummary, TorrentView, TrackerInfo, Transport, join_path,
 };
-use crate::id::hex_encode;
+use crate::dht::node::{DhtConfig, DhtHandle};
+use crate::id::{InfoHash, PeerId, hex_encode};
 use crate::limits::TORRENT_FILE_MAX;
+use crate::magnet;
+use crate::metainfo;
+use crate::net::dial::NetConfig;
+use crate::net::socks5::ProxyConfig;
+use crate::peer::conn::{Clock, RateLimits};
+use crate::peer::mse::EncryptionPolicy;
 pub use crate::storage::FilePriority;
+use crate::tracker::client::TrackerClient;
+use crate::utp::socket::UtpSocket;
+
+use torrent::{Setup, Torrent, TorrentCmd, TorrentStatus};
 
 /// Capacity of the command channel. Senders wait when it is full.
 pub const COMMAND_QUEUE: usize = 64;
+/// How often the session publishes a fresh snapshot while things change.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(300);
+/// How often the DHT routing table is saved.
+const DHT_SAVE_INTERVAL: Duration = Duration::from_secs(600);
+/// Commands queued to one torrent.
+const TORRENT_QUEUE: usize = 64;
 
 /// What the engine needs to start.
 #[derive(Clone, Debug)]
@@ -54,6 +86,25 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     /// Where settings are saved after a change. `None` keeps them in memory.
     pub config_file: Option<PathBuf>,
+}
+
+/// Outbound transport choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OutTransport {
+    /// uTP first with a short timeout, then TCP.
+    #[default]
+    Both,
+    /// TCP only.
+    Tcp,
+    /// uTP only (tests and benchmarks).
+    Utp,
+}
+
+/// Extra start options, mostly for tests and benchmarks.
+#[derive(Clone, Debug, Default)]
+pub struct EngineOptions {
+    /// Overrides the `transport` setting.
+    pub transport: Option<OutTransport>,
 }
 
 /// One torrent or all of them. Ids are already resolved by `app`.
@@ -101,6 +152,13 @@ pub enum EngineCommand {
         /// `(file index, priority)` pairs.
         files: Vec<(usize, FilePriority)>,
     },
+    /// Add peer addresses to a torrent's address book and try them now.
+    AddPeers {
+        /// The torrent.
+        id: TorrentId,
+        /// Peer addresses.
+        peers: Vec<SocketAddr>,
+    },
     /// Save state, announce `stopped`, exit.
     Shutdown,
 }
@@ -138,12 +196,19 @@ pub struct Engine;
 
 impl Engine {
     /// Spawns the session task and returns its handle. Must run inside a tokio
-    /// runtime. Fails if the data directory cannot be created.
+    /// runtime. Fails if the data directory cannot be created or nothing can
+    /// listen (with a bind address that cannot be bound, for example).
     pub async fn start(cfg: EngineConfig) -> io::Result<EngineHandle> {
+        Self::start_with(cfg, EngineOptions::default()).await
+    }
+
+    /// [`Engine::start`] with extra options.
+    pub async fn start_with(cfg: EngineConfig, opts: EngineOptions) -> io::Result<EngineHandle> {
         tokio::fs::create_dir_all(&cfg.data_dir).await?;
         let (tx, rx) = mpsc::channel(COMMAND_QUEUE);
-        let mut session = Session::new(cfg);
-        let (snap_tx, snap_rx) = watch::channel(Arc::new(session.build_snapshot()));
+        let mut session = Session::new(cfg, opts).await?;
+        session.load_saved().await;
+        let (snap_tx, snap_rx) = watch::channel(Arc::new(session.build()));
         tokio::spawn(async move { session.run(rx, snap_tx).await });
         Ok(EngineHandle {
             tx,
@@ -225,40 +290,311 @@ pub fn new_ipc_token() -> io::Result<String> {
     Ok(hex_encode(&bytes))
 }
 
-/// Writes `bytes` to `path` through a temp file and a rename.
+/// Writes `bytes` to `path` through a synced temp file and a rename.
 pub async fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await
+    let (p, b) = (path.to_path_buf(), bytes.to_vec());
+    tokio::task::spawn_blocking(move || resume::write_synced(&p, &b))
+        .await
+        .map_err(io::Error::other)?
 }
 
-// The stub session
+// Session wide state
 
-const STUB_NO_PEERS: &str = "the download engine is not built yet, this daemon only lists torrents";
+/// What every torrent task and connection shares.
+pub(crate) struct Shared {
+    pub(crate) clock: Clock,
+    pub(crate) peer_id: PeerId,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) listen_port: u16,
+    pub(crate) limits: Arc<RateLimits>,
+    pub(crate) peers_total: AtomicUsize,
+    pub(crate) piece_mem: AtomicUsize,
+    pub(crate) utp: Option<UtpSocket>,
+    pub(crate) tracker_key: u32,
+    settings: RwLock<Settings>,
+    net: NetConfig,
+    transport: OutTransport,
+    tracker: Arc<TrackerClient>,
+    dht: RwLock<Option<DhtHandle>>,
+    registry: RwLock<HashMap<InfoHash, mpsc::Sender<TorrentCmd>>>,
+    failures: Mutex<BTreeMap<&'static str, u64>>,
+}
 
-struct StubTorrent {
-    view: TorrentView,
-    has_metadata: bool,
+impl Shared {
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn net(&self) -> NetConfig {
+        self.net.clone()
+    }
+
+    pub(crate) fn out_transport(&self) -> OutTransport {
+        self.transport
+    }
+
+    /// The MSE policy for new connections. Strict privacy forces `Require`.
+    pub(crate) fn policy(&self) -> EncryptionPolicy {
+        let s = self.settings.read().unwrap_or_else(PoisonError::into_inner);
+        match (s.encryption, s.privacy) {
+            (_, Privacy::Strict) | (Encryption::Require, _) => EncryptionPolicy::Require,
+            (Encryption::Prefer, _) => EncryptionPolicy::Prefer,
+        }
+    }
+
+    /// `(strict privacy, proxy set)`.
+    pub(crate) fn privacy_flags(&self) -> (bool, bool) {
+        let strict = self
+            .settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .privacy
+            == Privacy::Strict;
+        (strict, self.net.proxy.is_some())
+    }
+
+    pub(crate) fn dht(&self) -> Option<DhtHandle> {
+        self.dht
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn tracker(&self) -> Arc<TrackerClient> {
+        Arc::clone(&self.tracker)
+    }
+
+    pub(crate) fn record_failure(&self, cause: &'static str) {
+        *self
+            .failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(cause)
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn known_hashes(&self) -> Vec<InfoHash> {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn torrent_sender(&self, ih: &InfoHash) -> Option<mpsc::Sender<TorrentCmd>> {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ih)
+            .cloned()
+    }
+
+    fn register(&self, ih: InfoHash, tx: mpsc::Sender<TorrentCmd>) {
+        self.registry
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ih, tx);
+    }
+
+    fn unregister(&self, ih: &InfoHash) {
+        self.registry
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(ih);
+    }
+
+    /// DHT may run: on in settings, not strict, no proxy.
+    fn dht_allowed(&self) -> bool {
+        let s = self.settings();
+        s.dht && s.privacy != Privacy::Strict && self.net.proxy.is_none()
+    }
+
+    async fn start_dht(&self) {
+        if !self.dht_allowed() || self.dht().is_some() {
+            return;
+        }
+        let s = self.settings();
+        let cfg = DhtConfig {
+            port: 0,
+            bind: s.bind_address,
+            bootstrap: s.dht_bootstrap.clone(),
+            state: resume::load_dht(&self.data_dir).await,
+            ipv6: true,
+            ..DhtConfig::default()
+        };
+        match DhtHandle::start(cfg).await {
+            Ok(h) => *self.dht.write().unwrap_or_else(PoisonError::into_inner) = Some(h),
+            Err(e) => eprintln!("waypoint: DHT did not start: {e}"),
+        }
+    }
+
+    async fn stop_dht(&self) {
+        let h = self
+            .dht
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(h) = h {
+            let _ = resume::save_dht(&self.data_dir, h.save_state().await).await;
+            h.shutdown().await;
+        }
+    }
+}
+
+fn kib(n: u32) -> u64 {
+    u64::from(n) * 1024
+}
+
+// The session
+
+struct Entry {
+    ih: InfoHash,
+    tx: mpsc::Sender<TorrentCmd>,
+    status: watch::Receiver<Arc<TorrentStatus>>,
+    join: JoinHandle<()>,
 }
 
 struct Session {
-    cfg: EngineConfig,
-    torrents: Vec<StubTorrent>,
+    shared: Arc<Shared>,
+    config_file: Option<PathBuf>,
+    torrents: Vec<Entry>,
     generation: u64,
+    stop_listener: watch::Sender<bool>,
 }
 
 impl Session {
-    fn new(cfg: EngineConfig) -> Self {
-        Self {
-            cfg,
+    async fn new(cfg: EngineConfig, opts: EngineOptions) -> io::Result<Self> {
+        let s = cfg.settings.clone();
+        let proxy = match s.proxy.as_deref() {
+            Some(url) => Some(ProxyConfig::parse(url).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("proxy setting: {e}"))
+            })?),
+            None => None,
+        };
+        let net = NetConfig {
+            bind_address: s.bind_address,
+            proxy,
+            ..NetConfig::default()
+        };
+        let transport = opts.transport.unwrap_or(match s.transport {
+            Transport::Both => OutTransport::Both,
+            Transport::Tcp => OutTransport::Tcp,
+        });
+        let clock = Clock::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut listener = None;
+        let mut utp = None;
+        let mut listen_port = 0;
+        if net.proxy.is_none() {
+            let want_utp = true;
+            let (tcp, u) = listener::bind(&net, s.listen_port, want_utp).await?;
+            listen_port = tcp.local_addr()?.port();
+            utp = u;
+            listener = Some(tcp);
+        }
+        let mut rand = [0u8; 16];
+        getrandom::fill(&mut rand).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut id12 = [0u8; 12];
+        id12.copy_from_slice(rand.get(..12).unwrap_or(&[0; 12]));
+        let mut key = [0u8; 4];
+        key.copy_from_slice(rand.get(12..16).unwrap_or(&[0; 4]));
+        let shared = Arc::new(Shared {
+            clock,
+            peer_id: PeerId::ours(id12),
+            data_dir: cfg.data_dir.clone(),
+            listen_port,
+            limits: Arc::new(RateLimits::new(
+                clock,
+                kib(s.down_limit_kib),
+                kib(s.up_limit_kib),
+            )),
+            peers_total: AtomicUsize::new(0),
+            piece_mem: AtomicUsize::new(0),
+            utp: utp.clone(),
+            tracker_key: u32::from_le_bytes(key),
+            tracker: Arc::new(TrackerClient::new(net.clone()).await?),
+            net,
+            transport,
+            settings: RwLock::new(s),
+            dht: RwLock::new(None),
+            registry: RwLock::new(HashMap::new()),
+            failures: Mutex::new(BTreeMap::new()),
+        });
+        if let Some(tcp) = listener {
+            listener::spawn(Arc::clone(&shared), tcp, utp, stop_rx);
+        }
+        shared.start_dht().await;
+        Ok(Self {
+            shared,
+            config_file: cfg.config_file,
             torrents: Vec::new(),
             generation: 0,
+            stop_listener: stop_tx,
+        })
+    }
+
+    /// Starts every torrent saved in the data directory.
+    async fn load_saved(&mut self) {
+        let root = self.shared.settings().download_root;
+        for stored in resume::load_all(&self.shared.data_dir).await {
+            let resume = stored.resume;
+            let subdir = resume.as_ref().and_then(|r| r.subdir.clone());
+            let save_path = match &subdir {
+                Some(s) => root.join(s),
+                None => root.clone(),
+            };
+            let paused = resume.as_ref().is_some_and(|r| r.paused);
+            let (meta, magnet) = match stored.source {
+                resume::StoredSource::Torrent(bytes) => match metainfo::parse(&bytes) {
+                    Ok(m) => (Some(m), None),
+                    Err(e) => {
+                        eprintln!("waypoint: skipping a saved torrent: {e}");
+                        continue;
+                    }
+                },
+                resume::StoredSource::Magnet(uri) => match magnet::parse(uri.trim()) {
+                    Ok(m) => (None, Some(m)),
+                    Err(e) => {
+                        eprintln!("waypoint: skipping a saved magnet: {e}");
+                        continue;
+                    }
+                },
+            };
+            let ih = meta
+                .as_ref()
+                .map(|m| m.info_hash)
+                .or(magnet.as_ref().map(|m| m.info_hash));
+            if ih.is_some_and(|ih| self.find(TorrentId::from(ih)).is_some()) {
+                continue;
+            }
+            self.spawn_torrent(Setup {
+                meta,
+                magnet,
+                subdir,
+                save_path,
+                paused,
+                resume,
+            })
+            .await;
         }
+    }
+
+    async fn spawn_torrent(&mut self, setup: Setup) {
+        let (t, status, events, internal) = Torrent::new(Arc::clone(&self.shared), setup).await;
+        let ih = status.borrow().info_hash;
+        let (tx, rx) = mpsc::channel(TORRENT_QUEUE);
+        self.shared.register(ih, tx.clone());
+        let join = tokio::spawn(t.run(rx, events, internal));
+        self.torrents.push(Entry {
+            ih,
+            tx,
+            status,
+            join,
+        });
     }
 
     async fn run(
@@ -266,18 +602,85 @@ impl Session {
         mut rx: mpsc::Receiver<Envelope>,
         snap_tx: watch::Sender<Arc<Snapshot>>,
     ) {
-        while let Some((cmd, reply)) = rx.recv().await {
-            let shutdown = matches!(cmd, EngineCommand::Shutdown);
-            let result = self.apply(cmd).await;
-            if result.is_ok() {
-                self.generation += 1;
-                snap_tx.send_replace(Arc::new(self.build_snapshot()));
-            }
-            let _ = reply.send(result);
-            if shutdown {
-                break;
+        let mut tick = tokio::time::interval(SNAPSHOT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut dht_save = tokio::time::interval(DHT_SAVE_INTERVAL);
+        dht_save.tick().await;
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some((cmd, reply)) = msg else { break };
+                    let shutdown = matches!(cmd, EngineCommand::Shutdown);
+                    let result = self.apply(cmd).await;
+                    self.publish(&snap_tx);
+                    let _ = reply.send(result);
+                    if shutdown {
+                        return;
+                    }
+                }
+                _ = tick.tick() => {
+                    if self.changed() {
+                        self.publish(&snap_tx);
+                    }
+                }
+                _ = dht_save.tick() => {
+                    if let Some(d) = self.shared.dht() {
+                        let _ = resume::save_dht(&self.shared.data_dir, d.save_state().await).await;
+                    }
+                }
             }
         }
+        // Every handle was dropped: stop cleanly anyway.
+        self.shutdown().await;
+    }
+
+    fn changed(&mut self) -> bool {
+        let mut any = false;
+        for t in &mut self.torrents {
+            if t.status.has_changed().unwrap_or(false) {
+                t.status.mark_unchanged();
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn publish(&mut self, snap_tx: &watch::Sender<Arc<Snapshot>>) {
+        self.generation += 1;
+        snap_tx.send_replace(Arc::new(self.build()));
+    }
+
+    fn find(&self, id: TorrentId) -> Option<usize> {
+        self.torrents
+            .iter()
+            .position(|t| t.ih == id.info_hash())
+    }
+
+    fn selected(&self, sel: Selection) -> Result<Vec<usize>, EngineError> {
+        match sel {
+            Selection::All => Ok((0..self.torrents.len()).collect()),
+            Selection::One(id) => self
+                .find(id)
+                .map(|i| vec![i])
+                .ok_or(EngineError::NotFound(id)),
+        }
+    }
+
+    async fn ask<T>(
+        &self,
+        i: usize,
+        make: impl FnOnce(oneshot::Sender<T>) -> TorrentCmd,
+    ) -> Result<T, EngineError> {
+        let t = self
+            .torrents
+            .get(i)
+            .ok_or_else(|| EngineError::Failed("torrent gone".into()))?;
+        let (tx, rx) = oneshot::channel();
+        t.tx.send(make(tx))
+            .await
+            .map_err(|_| EngineError::Failed("the torrent task has stopped".into()))?;
+        rx.await
+            .map_err(|_| EngineError::Failed("the torrent task has stopped".into()))
     }
 
     async fn apply(&mut self, cmd: EngineCommand) -> Result<(), EngineError> {
@@ -286,186 +689,296 @@ impl Session {
                 source,
                 subdir,
                 paused,
-            } => {
-                let id = source.id();
-                if self.find(id).is_some() {
-                    return Err(EngineError::AlreadyExists(id));
+            } => self.add(source, subdir, paused).await?,
+            EngineCommand::Pause(sel) => {
+                for i in self.selected(sel)? {
+                    self.ask(i, TorrentCmd::Pause).await?;
                 }
-                let mut save_path = self.cfg.settings.download_root.clone();
-                if let Some(sub) = subdir {
-                    save_path.push(sub);
-                }
-                self.torrents.push(stub_torrent(&source, save_path, paused));
             }
-            EngineCommand::Pause(sel) => self.set_paused(sel, true)?,
-            EngineCommand::Resume(sel) => self.set_paused(sel, false)?,
-            EngineCommand::Remove { id, delete_data: _ } => {
+            EngineCommand::Resume(sel) => {
+                for i in self.selected(sel)? {
+                    self.ask(i, TorrentCmd::Resume).await?;
+                }
+            }
+            EngineCommand::Remove { id, delete_data } => {
                 let i = self.find(id).ok_or(EngineError::NotFound(id))?;
-                self.torrents.remove(i);
+                self.ask(i, |reply| TorrentCmd::Remove { delete_data, reply })
+                    .await?;
+                let t = self.torrents.remove(i);
+                self.shared.unregister(&t.ih);
+                let _ = t.join.await;
             }
-            EngineCommand::Recheck(id) | EngineCommand::SetFilePriorities { id, .. } => {
-                self.find(id).ok_or(EngineError::NotFound(id))?;
+            EngineCommand::Recheck(id) => {
+                let i = self.find(id).ok_or(EngineError::NotFound(id))?;
+                self.ask(i, TorrentCmd::Recheck).await?;
             }
-            EngineCommand::ChangeSettings(changes) => {
-                for c in &changes {
-                    self.cfg.settings.apply(c);
-                }
-                self.save_settings().await?;
+            EngineCommand::SetFilePriorities { id, files } => {
+                let i = self.find(id).ok_or(EngineError::NotFound(id))?;
+                self.ask(i, |r| TorrentCmd::SetPriorities(files, r))
+                    .await?
+                    .map_err(EngineError::Failed)?;
             }
-            EngineCommand::Shutdown => {}
+            EngineCommand::AddPeers { id, peers } => {
+                let i = self.find(id).ok_or(EngineError::NotFound(id))?;
+                self.ask(i, |r| TorrentCmd::AddPeers(peers, r)).await?;
+            }
+            EngineCommand::ChangeSettings(changes) => self.change_settings(changes).await?,
+            EngineCommand::Shutdown => self.shutdown().await,
         }
         Ok(())
     }
 
-    fn find(&self, id: TorrentId) -> Option<usize> {
-        self.torrents.iter().position(|t| t.view.id() == id)
-    }
-
-    fn set_paused(&mut self, sel: Selection, paused: bool) -> Result<(), EngineError> {
-        if let Selection::One(id) = sel {
-            self.find(id).ok_or(EngineError::NotFound(id))?;
+    async fn add(
+        &mut self,
+        source: LoadedSource,
+        subdir: Option<PathBuf>,
+        paused: bool,
+    ) -> Result<(), EngineError> {
+        let id = source.id();
+        if self.find(id).is_some() {
+            return Err(EngineError::AlreadyExists(id));
         }
-        for t in &mut self.torrents {
-            if sel == Selection::All || sel == Selection::One(t.view.id()) {
-                t.view.detail.summary.state = running_state(paused, t.has_metadata);
+        let mut save_path = self.shared.settings().download_root;
+        if let Some(sub) = &subdir {
+            save_path.push(sub);
+        }
+        let data_dir = self.shared.data_dir.clone();
+        let ih = id.info_hash();
+        let fail = |e: io::Error| EngineError::Failed(format!("saving the torrent: {e}"));
+        let (meta, magnet) = match source {
+            LoadedSource::Torrent { meta, bytes } => {
+                resume::save_torrent(&data_dir, &ih, bytes).await.map_err(fail)?;
+                (Some(*meta), None)
             }
-        }
+            LoadedSource::Magnet(m) => {
+                resume::save_magnet(&data_dir, &ih, &m.to_uri())
+                    .await
+                    .map_err(fail)?;
+                (None, Some(m))
+            }
+        };
+        self.spawn_torrent(Setup {
+            meta,
+            magnet,
+            subdir: subdir.map(|s| s.to_string_lossy().into_owned()),
+            save_path,
+            paused,
+            resume: None,
+        })
+        .await;
         Ok(())
     }
 
-    async fn save_settings(&self) -> Result<(), EngineError> {
-        let Some(path) = &self.cfg.config_file else {
+    async fn change_settings(&mut self, changes: Vec<SettingChange>) -> Result<(), EngineError> {
+        let before = self.shared.settings();
+        {
+            let mut s = self
+                .shared
+                .settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for c in &changes {
+                s.apply(c);
+            }
+        }
+        let after = self.shared.settings();
+        self.shared
+            .limits
+            .set(kib(after.down_limit_kib), kib(after.up_limit_kib));
+        if self.shared.dht_allowed() {
+            self.shared.start_dht().await;
+        } else if before.dht || before.privacy != after.privacy {
+            self.shared.stop_dht().await;
+        }
+        for i in 0..self.torrents.len() {
+            let _ = self.ask(i, TorrentCmd::Settings).await;
+        }
+        self.save_settings(&after).await
+    }
+
+    async fn save_settings(&self, s: &Settings) -> Result<(), EngineError> {
+        let Some(path) = &self.config_file else {
             return Ok(());
         };
-        let json = serde_json::to_vec_pretty(&self.cfg.settings)
+        let json = serde_json::to_vec_pretty(s)
             .map_err(|e| EngineError::Failed(format!("encoding settings: {e}")))?;
         write_atomic(path, &json)
             .await
             .map_err(|e| EngineError::Failed(format!("saving {}: {e}", path.display())))
     }
 
-    fn build_snapshot(&self) -> Snapshot {
-        let active = self
-            .torrents
-            .iter()
-            .filter(|t| t.view.detail.summary.state != TorrentState::Paused)
-            .count();
-        Snapshot {
-            generation: self.generation,
-            settings: self.cfg.settings.clone(),
-            torrents: self.torrents.iter().map(|t| t.view.clone()).collect(),
-            stats: SessionStats {
-                torrents: u32::try_from(self.torrents.len()).unwrap_or(u32::MAX),
-                active: u32::try_from(active).unwrap_or(u32::MAX),
-                dht_nodes: None,
-                ..SessionStats::default()
-            },
+    async fn shutdown(&mut self) {
+        let _ = self.stop_listener.send(true);
+        let mut waits = Vec::new();
+        for t in &self.torrents {
+            let (tx, rx) = oneshot::channel();
+            if t.tx.send(TorrentCmd::Shutdown(tx)).await.is_ok() {
+                waits.push(rx);
+            }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(20), async {
+            for w in waits {
+                let _ = w.await;
+            }
+        })
+        .await;
+        for t in self.torrents.drain(..) {
+            self.shared.unregister(&t.ih);
+            t.join.abort();
+        }
+        self.shared.stop_dht().await;
+    }
+
+    fn build(&self) -> Snapshot {
+        let statuses: Vec<Arc<TorrentStatus>> =
+            self.torrents.iter().map(|t| t.status.borrow().clone()).collect();
+        build_snapshot(self.generation, &self.shared, &statuses)
     }
 }
 
-fn running_state(paused: bool, has_metadata: bool) -> TorrentState {
-    match (paused, has_metadata) {
-        (true, _) => TorrentState::Paused,
-        (false, true) => TorrentState::Downloading,
-        (false, false) => TorrentState::FetchingMetadata,
-    }
-}
-
-fn stub_torrent(source: &LoadedSource, save_path: PathBuf, paused: bool) -> StubTorrent {
-    let id = source.id();
-    let (name, size, piece_length, piece_count, private, comment, files, tiers) = match source {
-        LoadedSource::Torrent { meta, .. } => {
-            let files = meta
-                .info
-                .files
-                .iter()
-                .zip(0u32..)
-                .map(|(f, index)| FileInfo {
-                    index,
-                    path_from_torrent: join_path(&f.path),
-                    size: f.length,
-                    have: 0,
-                    progress: 0.0,
-                    priority: FilePriority::Normal,
-                })
-                .collect();
-            (
-                SwarmText::new(&meta.info.name),
-                meta.info.total_length,
-                meta.info.piece_length,
-                meta.info.piece_count(),
-                meta.info.private,
-                meta.comment.as_deref().map(SwarmText::new),
-                files,
-                meta.announce_tiers.clone(),
-            )
-        }
-        LoadedSource::Magnet(m) => (
-            SwarmText::new(m.name.as_deref().unwrap_or(&id.to_hex())),
-            0,
-            0,
-            0,
-            false,
-            None,
-            Vec::new(),
-            vec![m.trackers.clone()],
-        ),
+/// The one function that turns torrent statuses into a [`Snapshot`].
+fn build_snapshot(generation: u64, shared: &Shared, statuses: &[Arc<TorrentStatus>]) -> Snapshot {
+    let settings = shared.settings();
+    let mut stats = SessionStats {
+        torrents: u32::try_from(statuses.len()).unwrap_or(u32::MAX),
+        dht_nodes: shared
+            .dht()
+            .map(|d| u32::try_from(d.node_count()).unwrap_or(u32::MAX)),
+        listen_port: shared.listen_port,
+        ..SessionStats::default()
     };
-    let has_metadata = matches!(source, LoadedSource::Torrent { .. });
-    let trackers = tiers
+    let torrents = statuses
         .iter()
-        .zip(0u32..)
-        .flat_map(|(tier, n)| {
-            tier.iter().map(move |url| TrackerInfo {
-                url: SwarmText::new(url),
-                tier: n,
-                status: "not contacted".into(),
-                message_from_tracker: None,
-                seeders: None,
-                leechers: None,
-                peers: 0,
-                next_announce_secs: None,
-            })
+        .map(|t| {
+            if matches!(
+                t.state,
+                TorrentState::Downloading
+                    | TorrentState::Seeding
+                    | TorrentState::FetchingMetadata
+                    | TorrentState::Checking
+            ) {
+                stats.active += 1;
+            }
+            stats.down_rate += t.down_rate;
+            stats.up_rate += t.up_rate;
+            stats.downloaded += t.session_down;
+            stats.uploaded += t.session_up;
+            stats.peers += u32::try_from(t.peers.len()).unwrap_or(u32::MAX);
+            torrent_view(t)
         })
         .collect();
-    StubTorrent {
-        has_metadata,
-        view: TorrentView {
-            detail: TorrentDetail {
-                summary: TorrentSummary {
-                    id,
-                    name_from_torrent: name,
-                    state: running_state(paused, has_metadata),
-                    progress: 0.0,
-                    size,
-                    have: 0,
-                    downloaded: 0,
-                    uploaded: 0,
-                    down_rate: 0,
-                    up_rate: 0,
-                    peers: 0,
-                    eta_secs: None,
-                },
-                save_path,
-                piece_length,
-                piece_count,
-                pieces_have: 0,
-                private,
-                comment_from_torrent: comment,
-                error: None,
-                no_peers_reason: Some(STUB_NO_PEERS.into()),
+    Snapshot {
+        generation,
+        settings: settings.redacted(),
+        torrents,
+        stats,
+    }
+}
+
+fn ratio(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        (part as f64 / whole as f64).clamp(0.0, 1.0)
+    }
+}
+
+fn torrent_view(t: &TorrentStatus) -> TorrentView {
+    let progress = if t.piece_count == 0 {
+        0.0
+    } else if t.wanted_pieces == 0 {
+        1.0
+    } else {
+        ratio(u64::from(t.wanted_have), u64::from(t.wanted_pieces))
+    };
+    let eta_secs = (t.down_rate > 0 && t.wanted_left > 0).then(|| t.wanted_left / t.down_rate);
+    TorrentView {
+        detail: TorrentDetail {
+            summary: TorrentSummary {
+                id: TorrentId::from(t.info_hash),
+                name_from_torrent: SwarmText::new(&t.name),
+                state: t.state,
+                progress,
+                size: t.size,
+                have: t.have_bytes,
+                downloaded: t.downloaded,
+                uploaded: t.uploaded,
+                down_rate: t.down_rate,
+                up_rate: t.up_rate,
+                peers: u32::try_from(t.peers.len()).unwrap_or(u32::MAX),
+                eta_secs,
             },
-            peers: Vec::new(),
-            files,
-            trackers,
+            save_path: t.save_path.clone(),
+            piece_length: t.piece_length,
+            piece_count: t.piece_count,
+            pieces_have: t.pieces_have,
+            private: t.private,
+            comment_from_torrent: t.comment.as_deref().map(SwarmText::new),
+            error: t.error.as_deref().map(SwarmText::new),
+            no_peers_reason: t.no_peers_reason.clone(),
         },
+        peers: t
+            .peers
+            .iter()
+            .map(|p| PeerInfo {
+                addr: p.addr,
+                client_from_peer: p.client.as_deref().map(SwarmText::new),
+                encrypted: p.encrypted,
+                progress: ratio(u64::from(p.have), u64::from(t.piece_count)),
+                down_rate: p.down_rate,
+                up_rate: p.up_rate,
+                flags: PeerFlags {
+                    am_choking: p.am_choking,
+                    am_interested: p.am_interested,
+                    peer_choking: p.peer_choking,
+                    peer_interested: p.peer_interested,
+                    incoming: p.incoming,
+                },
+            })
+            .collect(),
+        files: t
+            .files
+            .iter()
+            .zip(0u32..)
+            .map(|(f, index)| FileInfo {
+                index,
+                path_from_torrent: join_path(&f.path),
+                size: f.size,
+                have: f.have,
+                progress: if f.size == 0 { 1.0 } else { ratio(f.have, f.size) },
+                priority: f.priority,
+            })
+            .collect(),
+        trackers: t
+            .trackers
+            .iter()
+            .map(|tr| TrackerInfo {
+                url: SwarmText::new(&tr.url),
+                tier: tr.tier,
+                status: tr.status.clone(),
+                message_from_tracker: tr.message.as_deref().map(SwarmText::new),
+                seeders: tr.seeders,
+                leechers: tr.leechers,
+                peers: tr.peers,
+                next_announce_secs: tr.next_announce_ms.map(|ms| ms / 1000),
+            })
+            .collect(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_settings(dir: &Path) -> Settings {
+        Settings {
+            download_root: dir.join("root"),
+            listen_port: 0,
+            dht: false,
+            bind_address: Some("127.0.0.1".parse().unwrap()),
+            ..Settings::default()
+        }
+    }
 
     #[test]
     fn token_is_64_hex_and_random() {
@@ -496,7 +1009,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wp-engine-cfg-{}", std::process::id()));
         let file = dir.join("config.json");
         let e = Engine::start(EngineConfig {
-            settings: Settings::default(),
+            settings: test_settings(&dir),
             data_dir: dir.clone(),
             config_file: Some(file.clone()),
         })

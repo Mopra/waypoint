@@ -1,1 +1,132 @@
-//! Edge: inbound TCP connections.
+//! Edge: inbound peer connections over TCP and uTP on the listen port.
+//!
+//! Each accepted stream gets its own handshake task (bounded by a semaphore
+//! and `limits::HANDSHAKE_TIMEOUT`). The handshake finds the torrent by info
+//! hash, plaintext or through MSE, and the established connection is handed
+//! to that torrent's task. Not started while a proxy is set.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+
+use super::Shared;
+use super::torrent::TorrentCmd;
+use crate::net::dial::NetConfig;
+use crate::peer::conn::{self, BoxStream, Ours, Transport};
+use crate::utp::socket::UtpSocket;
+
+/// Inbound handshakes running at once.
+const HANDSHAKES_MAX: usize = 64;
+/// Tries to find a port free for both TCP and UDP when the port is 0.
+const PORT_TRIES: usize = 8;
+
+/// Binds the TCP listener and, unless `want_utp` is false, a uTP socket on
+/// the same port number. A busy fixed port falls back to a free one, logged.
+pub(crate) async fn bind(
+    net: &NetConfig,
+    port: u16,
+    want_utp: bool,
+) -> io::Result<(TcpListener, Option<UtpSocket>)> {
+    let ip = net.bind_address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let mut last = None;
+    for attempt in 0..PORT_TRIES {
+        let try_port = if attempt == 0 { port } else { 0 };
+        let tcp = match TcpListener::bind(SocketAddr::new(ip, try_port)).await {
+            Ok(l) => l,
+            Err(e) => {
+                if net.bind_address.is_some() && try_port == 0 {
+                    // A bind address that cannot be bound: no fallback.
+                    return Err(e);
+                }
+                if attempt == 0 {
+                    eprintln!("waypoint: listen port {port} is busy ({e}), using a free port");
+                }
+                last = Some(e);
+                continue;
+            }
+        };
+        if !want_utp {
+            return Ok((tcp, None));
+        }
+        let actual = tcp.local_addr()?.port();
+        match UtpSocket::bind(SocketAddr::new(ip, actual)).await {
+            Ok(u) => return Ok((tcp, Some(u))),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("no free port")))
+}
+
+/// Accepts until `stop` turns true.
+pub(crate) fn spawn(
+    shared: Arc<Shared>,
+    tcp: TcpListener,
+    utp: Option<UtpSocket>,
+    stop: watch::Receiver<bool>,
+) {
+    let permits = Arc::new(Semaphore::new(HANDSHAKES_MAX));
+    {
+        let (shared, permits, mut stop) = (Arc::clone(&shared), Arc::clone(&permits), stop.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    r = tcp.accept() => {
+                        let Ok((s, addr)) = r else { continue };
+                        let _ = s.set_nodelay(true);
+                        handle(&shared, &permits, Box::new(s), addr, Transport::Tcp);
+                    }
+                    _ = stop.changed() => break,
+                }
+            }
+        });
+    }
+    if let Some(utp) = utp {
+        let mut stop = stop;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    r = utp.accept() => {
+                        let Ok((s, addr)) = r else { break };
+                        handle(&shared, &permits, Box::new(s), addr, Transport::Utp);
+                    }
+                    _ = stop.changed() => break,
+                }
+            }
+        });
+    }
+}
+
+fn handle(
+    shared: &Arc<Shared>,
+    permits: &Arc<Semaphore>,
+    stream: BoxStream,
+    addr: SocketAddr,
+    transport: Transport,
+) {
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        return;
+    };
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let known = shared.known_hashes();
+        if known.is_empty() {
+            return;
+        }
+        let ours = Ours {
+            peer_id: shared.peer_id,
+            dht: shared.dht().is_some(),
+        };
+        match conn::inbound(stream, addr, transport, known, ours, shared.policy()).await {
+            Ok(est) => {
+                if let Some(tx) = shared.torrent_sender(&est.info_hash) {
+                    let _ = tx.try_send(TorrentCmd::Inbound(Box::new(est)));
+                }
+            }
+            Err(e) => shared.record_failure(e.cause()),
+        }
+    });
+}
